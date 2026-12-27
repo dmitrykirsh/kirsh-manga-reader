@@ -1,4 +1,6 @@
 # Python
+.venv/
+.pytest_cache/
 __pycache__/
 *.pyc
 *.pyo
@@ -10,6 +12,8 @@ __pycache__/
 dist/
 build/
 *.spec
+!KirshMangaReader.spec
+releases/
 
 # Логи
 *.log
@@ -35,10 +39,10 @@ base_library.zip
 
 # Windows
 Thumbs.db
-desktop.ini__pycache__/ 
-*.pyc 
-*.log 
-build/ 
-dist/ 
-*.spec 
-releases/ 
+desktop.ini
+
+# Local reader data
+/reader_config.json*
+/mangalib_token.json
+/*_cookies*.json
+/ComXWebView/

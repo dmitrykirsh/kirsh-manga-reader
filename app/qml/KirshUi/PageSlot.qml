@@ -3,7 +3,9 @@ import KirshUi 1.0
 
 // Слот экрана. Входящий: 20 px по оси + fade 240 мс; уходящий: только fade, быстрее.
 // slide = false (читалка) — мгновенный fade без сдвига.
-Item {
+// Фокус переходит к активному дочернему экрану. Обычный Item перехватывал
+// клавиши у читалки до первого щелчка по странице.
+FocusScope {
     id: root
     property bool shown: false
     property bool slide: true

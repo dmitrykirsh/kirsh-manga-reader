@@ -6,6 +6,7 @@ import KirshUi 1.0
 Modal {
     id: root
     property var d: backend.downloads.authDialog
+    readonly property bool automatic: !!(d && d.automatic)
     title: "Вход в аккаунт"
     subtitle: d && d.site ? d.site : ""
     panelWidth: 480
@@ -17,8 +18,8 @@ Modal {
         target: backend.downloads
         function onAuthDialogChanged() {
             var v = backend.downloads.authDialog
-            if (v && v.visible && !root.opened) root.open()
-            else if ((!v || !v.visible) && root.opened) root.close()
+            if (v && v.visible && !root.visible) root.open()
+            else if ((!v || !v.visible) && root.visible) root.close()
         }
     }
 
@@ -37,7 +38,8 @@ Modal {
         }
         Text {
             width: parent.width
-            text: "Войдите в аккаунт в открывшемся окне браузера. Когда закончите, нажмите «Я вошёл»."
+            text: root.automatic ? "После подтверждения входа читалка продолжит работу автоматически."
+                                 : "Войдите в аккаунт в открывшемся окне браузера. Когда закончите, нажмите «Я вошёл»."
             wrapMode: Text.WordWrap
             color: Theme.textDim
             font.family: Theme.uiFont
@@ -48,6 +50,6 @@ Modal {
     }
     footer: [
         AppButton { text: "Отмена"; variant: "ghost"; onClicked: backend.downloads.cancelAuth() },
-        AppButton { text: "Я вошёл — продолжить"; variant: "primary"; onClicked: backend.downloads.confirmAuth() }
+        AppButton { visible: !root.automatic; text: "Я вошёл — продолжить"; variant: "primary"; onClicked: backend.downloads.confirmAuth() }
     ]
 }

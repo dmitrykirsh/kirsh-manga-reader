@@ -2,10 +2,10 @@ import QtQuick 2.15
 
 // Прокрутка средней кнопкой мыши: зажал колесо над списком/сеткой — тащишь, контент
 // едет за курсором. Кладётся как обычный дочерний элемент внутрь Flickable/ListView/GridView
-// (flick по умолчанию — родитель). В читалке не используется: там своя система жестов.
+// Нужна явная ссылка, поскольку непосредственный родитель — contentItem.
 DragHandler {
     id: root
-    property Flickable flick: parent
+    required property Flickable flick
     target: null
     acceptedButtons: Qt.MiddleButton
     acceptedDevices: PointerDevice.Mouse

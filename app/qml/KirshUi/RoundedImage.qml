@@ -33,7 +33,9 @@ Item {
         mipmap: true
         fillMode: root.fillMode
         opacity: 0
-        layer.enabled: true
+        // Программный рендерер Qt не поддерживает шейдер маски.
+        // Без слоя Image отрисовывается напрямую, со всеми пикселями обложки.
+        layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
         layer.effect: MultiEffect {
             maskEnabled: true
             maskSource: mask
@@ -47,7 +49,7 @@ Item {
         id: mask
         anchors.fill: parent
         visible: false
-        layer.enabled: true
+        layer.enabled: img.layer.enabled
         layer.smooth: true
         Rectangle { anchors.fill: parent; radius: root.radius; color: "black" }
     }

@@ -2,6 +2,13 @@ import os
 import json
 import hashlib
 import logging
+import re
+import tempfile
+import time
+import unicodedata
+from difflib import SequenceMatcher
+
+import requests
 
 import mangadex_client as mangadex
 import jikan_client as jikan
@@ -19,19 +26,36 @@ def load_cached_info(item_path):
         return None
     try:
         with open(path, 'r', encoding='utf-8') as f:
-            return json.load(f)
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
     except Exception as e:
         logging.error(f"Не удалось прочитать кэш информации о манге {path}: {e}")
         return None
 
 
+def cached_info_is_stale(item_path):
+    """Раз в сутки обновляем сведения при открытии, в том числе старый кэш без даты."""
+    try:
+        return time.time() - os.path.getmtime(_cache_path(item_path)) >= 24 * 60 * 60
+    except OSError:
+        return True
+
+
 def save_cached_info(item_path, info):
     path = _cache_path(item_path)
+    tmp_path = None
     try:
-        with open(path, 'w', encoding='utf-8') as f:
+        with tempfile.NamedTemporaryFile(mode="w", dir=INFO_CACHE_DIR, encoding="utf-8", delete=False) as f:
+            tmp_path = f.name
             json.dump(info, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
     except Exception as e:
         logging.error(f"Не удалось сохранить кэш информации о манге {path}: {e}")
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def clear_cached_info(item_path):
@@ -92,12 +116,11 @@ def _dedup_chapters(raw_chapters):
 def from_mangadex(manga_id):
     details = mangadex.get_manga_details(manga_id)
     attrs = details["attributes"]
-    raw_chapters = mangadex.get_chapter_feed(manga_id)
-    return {
+    info = {
         "source": "mangadex",
         "source_id": manga_id,
         "title": next(iter(attrs["title"].values()), ""),
-        "title_ru": mangadex.get_russian_title(attrs),
+        "title_ru": attrs["title"].get("ru") or mangadex.get_russian_title(attrs),
         "author": mangadex.get_name_from_relationship(details["relationships"], "author"),
         "artist": mangadex.get_name_from_relationship(details["relationships"], "artist"),
         "genres": _pick_genres(attrs.get("tags")),
@@ -108,9 +131,17 @@ def from_mangadex(manga_id):
         "rating": None,
         "content_rating": attrs.get("contentRating"),
         "last_chapter": attrs.get("lastChapter") or None,
-        "chapters": _dedup_chapters(raw_chapters),
         "mal_url": (f"https://myanimelist.net/manga/{mangadex.get_mal_id(attrs)}" if mangadex.get_mal_id(attrs) else None),
     }
+    try:
+        info["chapters"] = _dedup_chapters(mangadex.get_chapter_feed(manga_id))
+    except (requests.RequestException, ValueError, TypeError, AttributeError) as e:
+        # Отдельный запрос на список переводов может завершиться ошибкой,
+        # хотя сама карточка уже получена.
+        logging.warning("MangaDex: список глав недоступен (%s)", type(e).__name__)
+        info["chapters"] = []
+        info["feed_unavailable"] = True
+    return info
 
 
 def search_mangadex(query, limit=5):
@@ -126,13 +157,32 @@ def _titles_of(result):
     return titles
 
 
-def _matches(result, needle):
-    needle = needle.lower()
-    for t in _titles_of(result):
-        t = t.lower()
-        if needle in t or t in needle:
-            return True
-    return False
+def _normalized(title):
+    title = unicodedata.normalize("NFKC", title).casefold().replace("ё", "е")
+    return " ".join(re.findall(r"[^\W_]+", title))
+
+
+def _title_score(result, query):
+    """Точное название и расшифровка аббревиатуры важнее совпадения части названия."""
+    best = 0
+    for title in _titles_of(result):
+        name = _normalized(title)
+        if not name or not query:
+            continue
+        if name == query:
+            return 3
+        words = name.split()
+        # «GTO: Great Teacher Onizuka» подходит и для GTO, и для полного
+        # названия. У продолжений вроде «GTO: Paradise Lost» инициалы другие.
+        if (len(words) >= 3 and words[0] == "".join(w[0] for w in words[1:])
+                and query in (words[0], " ".join(words[1:]))):
+            return 3
+        ratio = SequenceMatcher(None, name, query).ratio()
+        if min(len(name), len(query)) >= 5 and ratio >= 0.84:
+            best = max(best, 2 + ratio)  # одна-две опечатки в длинном названии
+        elif query in name or name in query:
+            best = max(best, 1 + ratio)
+    return best
 
 
 def _suffix_query(folder_name):
@@ -146,21 +196,34 @@ def _suffix_query(folder_name):
     return suffix if len(suffix) > 3 else None
 
 
-def search_mangadex_best(folder_name, limit=1):
-    """Ищет по полному имени папки; если это не даёт явно совпадающего результата и
-    папка похожа на конвенцию 'Автор - Название', пробует резервный запрос по части
-    после тире и предпочитает его результат."""
-    full_results = mangadex.search_manga(folder_name, limit=limit)
+def search_mangadex_best(folder_name, limit=1, *, volume_count=0):
+    """Ранжируем несколько кандидатов даже для карточки с одним результатом."""
+    def ranked(query, match_name):
+        results = mangadex.search_manga(query, limit=max(10, limit))
+        needle = _normalized(match_name)
 
+        def rank(item):
+            same_volumes = volume_count > 1 and str(item["attributes"].get("lastVolume")) == str(volume_count)
+            return _title_score(item, needle), same_volumes
+
+        return sorted(results, key=rank, reverse=True)
+
+    results = ranked(folder_name, folder_name)
+    if results and _title_score(results[0], _normalized(folder_name)) >= 2:
+        return results[:limit]
     suffix = _suffix_query(folder_name)
     if suffix:
-        full_matches = bool(full_results) and _matches(full_results[0], folder_name)
-        if not full_matches:
-            suffix_results = mangadex.search_manga(suffix, limit=limit)
-            if suffix_results and _matches(suffix_results[0], suffix):
-                return suffix_results
-
-    return full_results
+        alternate = ranked(suffix, suffix)
+        if alternate and _title_score(alternate[0], _normalized(suffix)) > 0:
+            return alternate[:limit]
+    elif not results:
+        # При опечатке в последнем слове сервис иногда не возвращает ничего.
+        # Сокращаем только запрос, а сверяем всегда исходное полное название.
+        prefix = folder_name.rpartition(" ")[0].strip()
+        if len(prefix) >= 6:
+            alternate = ranked(prefix, folder_name)
+            return [r for r in alternate if _title_score(r, _normalized(folder_name)) >= 2][:limit]
+    return results[:limit]
 
 
 def _find_by_mal_id(mal_id, search_title):

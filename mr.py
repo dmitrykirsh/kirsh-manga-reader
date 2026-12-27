@@ -5,8 +5,10 @@ import logging
 os.environ["QT_LOGGING_RULES"] = "*.debug=false;qt.gui.icc=false;qt.gui.imageio=false"
 
 import ctypes
+from app.version import APP_VERSION
+
 try:
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('KirshMangaReader.3.6')
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f'KirshMangaReader.{APP_VERSION}')
 except Exception as e:
     logging.warning(f"Не удалось задать AppUserModelID: {e}")
 

@@ -5,9 +5,11 @@ import json
 import shutil
 import logging
 import subprocess
+import tempfile
 import datetime
 import urllib.request
 import webbrowser
+from pathlib import Path
 
 import requests
 from natsort import natsorted
@@ -15,7 +17,7 @@ from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot, pyqtProperty, QTimer
 from PyQt6.QtWidgets import QFileDialog
 
 import mangadex_client
-from app import info_data, theme
+from app import info_data, reading_state, theme
 from app.cache import BoundedCache, COVER_CACHE
 from app.constants import (CONFIG_PATH, VALID_EXTENSIONS, ARCHIVE_EXTENSIONS, APP_VERSION,
                            GITHUB_REPO, is_newer_version)
@@ -37,6 +39,7 @@ class Backend(QObject):
     tabChanged = pyqtSignal()
     dirChanged = pyqtSignal()
     libraryChanged = pyqtSignal()
+    libraryOptionsChanged = pyqtSignal()
     cardWidthChanged = pyqtSignal()
     rootChanged = pyqtSignal()
     updateChanged = pyqtSignal()
@@ -51,10 +54,17 @@ class Backend(QObject):
             "root_dir": "", "progress": {}, "theme": theme.DEFAULT_PRESET,
             "archive_cache": {}, "card_width": 220, "show_navigation_hint": True,
             "metadata": {}, "webtoon_mode": {}, "mangadex_enabled": True,
+            "bookmarks": {}, "rtl_mode": {},
         }
         self._load_config()
         self.config["theme"] = theme.normalize_name(self.config.get("theme"))
         MangaItem.GLOBAL_CACHE = BoundedCache(300, self.config.get("archive_cache", {}))
+        stats = self.config.get("archive_stats", {})
+        if isinstance(stats, dict):
+            for path, pages in list(MangaItem.GLOBAL_CACHE.items()):
+                entry = stats.get(path)
+                if isinstance(pages, list) and isinstance(entry, dict):
+                    MangaItem.GLOBAL_CACHE[path] = dict(entry, pages=pages)
 
         self._page = "library"
         self._tab = 0
@@ -87,23 +97,86 @@ class Backend(QObject):
 
     # ---------------------------------------------------------------- конфиг
     def _load_config(self):
-        if os.path.exists(CONFIG_PATH):
+        primary = Path(CONFIG_PATH)
+        backup = primary.with_suffix(primary.suffix + ".bak")
+        self._config_bytes = None
+        self._config_read_failed = False
+        self._config_from_backup = False
+        for path in (primary, backup):
             try:
-                with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
-                    self.config.update(json.load(f))
-            except Exception as e:
-                logging.error(f"Не удалось прочитать конфиг: {e}")
+                content = path.read_bytes()
+                data = json.loads(content.decode("utf-8-sig"))
+                mappings = (*reading_state.SECTIONS, "archive_cache")
+                if (not isinstance(data, dict) or not isinstance(data.get("root_dir", ""), str)
+                        or any(not isinstance(data.get(key, {}), dict) for key in mappings)):
+                    raise ValueError("Неверная структура настроек")
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, RecursionError) as exc:
+                logging.error("Не удалось прочитать %s: %s", path.name, exc)
+                self._config_read_failed = True
+                continue
+            self.config.update(data)
+            self._config_bytes = content
+            self._config_read_failed = False
+            self._config_from_backup = path == backup
+            if self._config_from_backup:
+                logging.warning("Настройки восстановлены из %s", backup.name)
+            return
+        if self._config_read_failed:
+            logging.error("Автосохранение отключено, чтобы не перезаписать нечитаемые настройки.")
 
     def save_config(self):
-        self.config["archive_cache"] = MangaItem.GLOBAL_CACHE
+        if self._config_read_failed:
+            return
+
+        def atomic_write(path, content):
+            tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False)
+            try:
+                with tmp:
+                    tmp.write(content)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(tmp.name, path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+
         try:
-            with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, ensure_ascii=False, indent=4)
+            # Фоновые задачи добавляют и перемещают записи в OrderedDict.
+            # При конфликте сохраняем прогресс с предыдущим снимком кэша.
+            try:
+                cache = dict(MangaItem.GLOBAL_CACHE)
+                # Версия 3.6 читает список страниц архива напрямую. Храним
+                # сигнатуры отдельно, чтобы можно было вернуться к прежнему EXE.
+                stats = {}
+                for path, entry in cache.items():
+                    if isinstance(entry, dict) and entry.get("type") in ("zip", "rar"):
+                        stats[path] = {"signature": entry["signature"], "type": entry["type"]}
+                        cache[path] = entry["pages"]
+            except (RuntimeError, KeyError):
+                cache = self.config.get("archive_cache", {})
+                stats = self.config.get("archive_stats", {})
+            snapshot = dict(self.config, archive_cache=cache, archive_stats=stats)
+            content = json.dumps(snapshot, ensure_ascii=False, indent=4).encode("utf-8")
+            primary = Path(CONFIG_PATH)
+            backup = primary.with_suffix(primary.suffix + ".bak")
+            if not self._config_from_backup:
+                if content == self._config_bytes and primary.is_file() and backup.is_file():
+                    return
+                # Копируем только ранее успешно прочитанные или записанные данные.
+                atomic_write(backup, self._config_bytes or content)
+            atomic_write(primary, content)
+            self._config_bytes = content
+            self._config_from_backup = False
+            self.config["archive_cache"] = cache
+            self.config["archive_stats"] = stats
         except Exception as e:
             logging.error(f"Не удалось сохранить конфиг: {e}")
 
     def report_progress(self, path, page, total):
-        self.config["progress"][path] = {"page": page, "total": total}
+        self.config["progress"][path] = {
+            "page": page, "total": total, "updated_at": datetime.datetime.now().timestamp(),
+        }
         self._save_timer.start()
 
     def get_webtoon_pref(self, path):
@@ -239,6 +312,23 @@ class Backend(QObject):
     def emptyKind(self):
         return self._empty_kind
 
+    @pyqtProperty(str, notify=libraryOptionsChanged)
+    def librarySort(self):
+        key = self.config.get("library_sort", "name")
+        return key if key in library.SORTS else "name"
+
+    @pyqtProperty(str, notify=libraryOptionsChanged)
+    def libraryStatus(self):
+        return self._model.status_filter
+
+    @pyqtProperty(int, notify=libraryOptionsChanged)
+    def libraryRating(self):
+        return self._model.rating_filter
+
+    @pyqtProperty(int, notify=libraryChanged)
+    def libraryTotal(self):
+        return self._model.total_count()
+
     @pyqtProperty(int, notify=cardWidthChanged)
     def cardWidth(self):
         return int(self.config.get("card_width", 220))
@@ -311,6 +401,17 @@ class Backend(QObject):
         self._model.set_filter(self._search)
         self._update_empty()
 
+    @pyqtSlot(str, str, int)
+    def setLibraryOptions(self, sort_key, status, rating):
+        if not self._model.set_options(sort_key, status, rating):
+            return
+        # Фильтры действуют на все вкладки до сброса или закрытия читалки.
+        if sort_key != self.librarySort:
+            self.config["library_sort"] = sort_key
+            self._save_timer.start()
+        self.libraryOptionsChanged.emit()
+        self._update_empty()
+
     def refresh_library_soft(self):
         """Обновить карточки после смены статуса/оценки, не трогая страницу."""
         self.refresh_library()
@@ -323,8 +424,8 @@ class Backend(QObject):
         self._loading = True
         self.libraryChanged.emit()
         if not root or not os.path.exists(root):
-            self._model.set_entries([])
-            self._finish_scan()
+            self._model.set_entries([], self.librarySort)
+            self._finish_scan(no_root=True)
             return
         if self._tab == 0 and (not self._dir or not os.path.exists(self._dir)):
             self._dir = root
@@ -345,18 +446,20 @@ class Backend(QObject):
             if error is not None:
                 self.toast("error", f"Не удалось прочитать библиотеку: {error}")
                 result = []
-            self._model.set_entries(result)
+            self._model.set_entries(result, self.librarySort)
             self._finish_scan()
 
         run_async(work, done)
 
-    def _finish_scan(self):
+    def _finish_scan(self, no_root=False):
         self._loading = False
-        self._update_empty()
+        self._update_empty(no_root)
 
-    def _update_empty(self):
-        root = self.config.get("root_dir")
-        if not root or not os.path.exists(root):
+    def _update_empty(self, no_root=None):
+        # Фильтры и поиск работают только со снимком уже открытой папки.
+        if no_root is None:
+            no_root = self._empty_kind == "noRoot" or not self.config.get("root_dir")
+        if no_root:
             kind = "noRoot"
         elif self._model.total_count() == 0:
             kind = "emptyFolder" if self._tab == 0 else "emptyTab"
@@ -403,13 +506,15 @@ class Backend(QObject):
                 self.open_manga(manga, start_page=len(manga.pages) - 1)
 
     def _open_folder_continue(self, folder):
-        norm = os.path.abspath(folder) + os.sep
-        target = None
-        for p, data in self.config["progress"].items():
-            if os.path.abspath(p).startswith(norm) and isinstance(data, dict) \
-                    and 0 < data.get("page", 0) < (data.get("total", 0) - 1):
-                target = p
-                break
+        norm = os.path.normcase(os.path.abspath(folder))
+        progress = self.config["progress"]
+        candidates = []
+        for path, data in progress.items():
+            current = os.path.normcase(os.path.abspath(path))
+            if ((current == norm or current.startswith(norm + os.sep)) and isinstance(data, dict)
+                    and 0 < data.get("page", 0) < data.get("total", 0) - 1 and os.path.exists(path)):
+                candidates.append(path)
+        target = max(candidates, key=lambda p: reading_state.read_time(progress[p]), default=None)
         if not target:
             for root, _, files in os.walk(folder):
                 arch = [os.path.join(root, f) for f in files if f.lower().endswith(ARCHIVE_EXTENSIONS)]
@@ -603,10 +708,17 @@ class Backend(QObject):
             self.toast("error", f"Не удалось переименовать: {e}")
             return
         self._volumes_cache.clear()
-        for store in (self.config["progress"], self.config.get("metadata", {}), COVER_CACHE, MangaItem.GLOBAL_CACHE):
+        reading_state.move_records(self.config, path, new_path)
+        for store in (COVER_CACHE, MangaItem.GLOBAL_CACHE):
             if path in store:
                 store[new_path] = store.pop(path)
         info_data.rename_cached_info(path, new_path)
+        old_cover = get_custom_cover_path(path)
+        if os.path.isfile(old_cover):
+            try:
+                os.replace(old_cover, get_custom_cover_path(new_path))
+            except OSError as exc:
+                self.toast("warn", f"Не удалось перенести обложку: {exc}")
         self.save_config()
         self.toast("success", f"Переименовано: {new_name}")
         if self._page == "info":
@@ -616,13 +728,12 @@ class Backend(QObject):
     @pyqtSlot(str)
     def deleteItem(self, path):
         try:
-            self._reset_progress(path)
             if os.path.isdir(path):
                 shutil.rmtree(path)
             else:
                 os.remove(path)
             self._volumes_cache.clear()
-            self.config.get("metadata", {}).pop(path, None)
+            reading_state.move_records(self.config, path)
             COVER_CACHE.pop(path, None)
             MangaItem.GLOBAL_CACHE.pop(path, None)
             cp = get_custom_cover_path(path)
@@ -753,18 +864,12 @@ class Backend(QObject):
         path, _ = QFileDialog.getSaveFileName(None, "Экспорт прогресса чтения", "kirsh_manga_progress.json", "JSON (*.json)")
         if not path:
             return
-        exported = {}
-        for p, data in self.config["progress"].items():
-            try:
-                rel = os.path.relpath(p, root)
-            except ValueError:
-                continue
-            if not rel.startswith(".."):
-                exported[rel] = data
         try:
+            payload = reading_state.export_state(self.config)
             with open(path, 'w', encoding='utf-8') as f:
-                json.dump({"app": "KirshMangaReader", "format_version": 1, "progress": exported}, f, ensure_ascii=False, indent=2)
-            self.toast("success", f"Прогресс экспортирован: {len(exported)} записей.")
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            count = sum(len(payload[k]) for k in reading_state.SECTIONS)
+            self.toast("success", f"Экспортировано записей: {count}.")
         except Exception as e:
             self.toast("error", f"Не удалось сохранить файл: {e}")
 
@@ -778,31 +883,19 @@ class Backend(QObject):
         if not path:
             return
         try:
-            with open(path, 'r', encoding='utf-8') as f:
+            with open(path, 'r', encoding='utf-8-sig') as f:
                 payload = json.load(f)
+            added, skipped = reading_state.import_state(self.config, payload, replace)
         except Exception as e:
             self.toast("error", f"Не удалось прочитать файл: {e}")
             return
-        imported = payload.get("progress") if isinstance(payload, dict) else None
-        if not isinstance(imported, dict):
-            self.toast("error", "Файл не похож на экспорт прогресса Kirsh Manga Reader.")
-            return
-        added = missing = 0
-        for rel, data in imported.items():
-            p = os.path.normpath(os.path.join(root, rel))
-            if not os.path.exists(p):
-                missing += 1
-                continue
-            if p in self.config["progress"] and not replace:
-                continue
-            self.config["progress"][p] = data
-            added += 1
-        self.save_config()
-        self.refresh_library()
+        if added:
+            self.save_config()
+            self._after_change()
         msg = f"Импортировано записей: {added}."
-        if missing:
-            msg += f" Не найдено на диске: {missing}."
-        self.toast("success" if added else "warn", msg)
+        if skipped:
+            msg += f" Нет книги или неверные данные: {skipped}."
+        self.toast("success" if added else ("warn" if skipped else "info"), msg)
 
     # ------------------------------------------------------------ обновления
     @pyqtSlot(bool)
@@ -853,6 +946,17 @@ class Backend(QObject):
 
     # ------------------------------------------------------------- загрузки
     def _on_download_finished(self, title, folder):
+        # При докачке том меняется на месте. Не показывать старый список страниц и обложку.
+        prefix = os.path.normcase(os.path.abspath(folder))
+        paths = {folder}
+        for cache in (MangaItem.GLOBAL_CACHE, COVER_CACHE, self._volumes_cache):
+            for path in list(cache):
+                current = os.path.normcase(os.path.abspath(path))
+                if current == prefix or current.startswith(prefix + os.sep):
+                    cache.pop(path, None)
+                    paths.add(path)
+        for path in paths:
+            self._cover_ver[path] = self.cover_version(path) + 1
         self.toast("success", f"Манга «{title}» скачана: {folder}")
         self.refresh_library()
 

@@ -52,6 +52,15 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s2
             AppButton {
+                objectName: "chooseSeriesButton"
+                visible: backend.mangadexEnabled === true
+                text: "Выбрать серию"
+                icon: "search"
+                variant: "ghost"
+                onClicked: seriesPicker.open()
+                onVisibleChanged: if (!visible && seriesPicker.opened) seriesPicker.close()
+            }
+            AppButton {
                 text: "Указать ссылку"
                 icon: "link"
                 variant: "ghost"
@@ -61,6 +70,136 @@ Item {
             }
             IconButton { icon: "refresh"; tip: "Обновить данные"; onClicked: page.info.refresh() }
             IconButton { id: moreBtn; icon: "more"; tip: "Ещё"; onClicked: moreMenu.openAt(moreBtn, moreBtn.width - moreMenu.width, moreBtn.height + 4) }
+        }
+    }
+
+    Modal {
+        id: seriesPicker
+        objectName: "seriesPicker"
+        title: "Выбрать серию на MangaDex"
+        subtitle: "Выберите, откуда загружать описание и данные о манге."
+        panelWidth: 620
+        onAboutToShow: {
+            seriesQuery.text = page.info.seriesSearchTitle()
+            page.info.searchSeries(seriesQuery.text)
+        }
+        onOpened: seriesQuery.focusInput()
+        onClosed: page.info.clearSeriesSearch()
+        function selectSeries(id) {
+            // Выбор очищает список, поэтому закрываем окно вне уничтожаемой строки.
+            page.info.chooseSeries(id)
+            close()
+        }
+
+        Column {
+            width: parent.width
+            spacing: Theme.s3
+            Row {
+                width: parent.width
+                spacing: Theme.s2
+                SearchField {
+                    id: seriesQuery
+                    objectName: "seriesQuery"
+                    width: parent.width - findSeries.width - parent.spacing
+                    placeholder: "Название серии"
+                    onTextChanged: page.info.clearSeriesSearch()
+                    onAccepted: if (findSeries.enabled) findSeries.clicked()
+                    onEscaped: seriesPicker.close()
+                }
+                AppButton {
+                    id: findSeries
+                    objectName: "findSeries"
+                    text: "Найти"
+                    icon: "search"
+                    variant: "primary"
+                    enabled: seriesQuery.text.trim() !== "" && !page.info.choiceBusy
+                    busy: page.info.choiceBusy
+                    onClicked: page.info.searchSeries(seriesQuery.text)
+                }
+            }
+            ListView {
+                id: seriesResults
+                objectName: "seriesResults"
+                width: parent.width
+                height: 328
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                C.ScrollBar.vertical: AppScrollBar {}
+                model: page.info.seriesChoices
+                onCountChanged: positionViewAtBeginning()
+                Text {
+                    visible: !seriesResults.count
+                    anchors.centerIn: parent
+                    width: parent.width - Theme.s4
+                    text: page.info.choiceBusy ? "Ищу на MangaDex…"
+                          : page.info.choiceMessage || "Введите название и нажмите «Найти»."
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    color: Theme.textDim
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fsBody
+                }
+                delegate: Item {
+                    id: seriesRow
+                    required property var modelData
+                    required property int index
+                    width: seriesResults.width - Theme.s4
+                    height: 82
+                    Column {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width - selectButton.width - Theme.s3
+                        spacing: 2
+                        Text {
+                            width: parent.width
+                            text: seriesRow.modelData.name
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            color: Theme.text
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fsBody
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            visible: text !== ""
+                            width: parent.width
+                            text: seriesRow.modelData.original
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            color: Theme.textDim
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fsSmall
+                        }
+                        Text {
+                            visible: text !== ""
+                            width: parent.width
+                            text: seriesRow.modelData.detail
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            color: Theme.textDim
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fsSmall
+                        }
+                    }
+                    AppButton {
+                        id: selectButton
+                        objectName: "selectSeries_" + seriesRow.index
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        compact: true
+                        text: seriesRow.modelData.current ? "Выбрано" : "Выбрать"
+                        checked: seriesRow.modelData.current
+                        icon: checked ? "check" : ""
+                        Accessible.name: text + " " + seriesRow.modelData.name
+                        onClicked: seriesPicker.selectSeries(seriesRow.modelData.id)
+                    }
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: Theme.hairline
+                    }
+                }
+            }
         }
     }
 
@@ -75,7 +214,7 @@ Item {
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         C.ScrollBar.vertical: AppScrollBar {}
-        DragScroll {}
+        DragScroll { flick: scroll }
 
         Column {
             id: body
@@ -91,13 +230,29 @@ Item {
                 spacing: Theme.s6
                 readonly property bool narrow: parent.width < 760
 
-                RoundedImage {
+                Item {
                     id: cover
                     width: hero.narrow ? 180 : 264
                     height: Math.round(width * 1.42)
-                    radius: Theme.rLg
-                    source: page.info.cover
-                    sourceSize: Qt.size(width * Screen.devicePixelRatio, height * Screen.devicePixelRatio)
+                    readonly property size pixels: Qt.size(width * Screen.devicePixelRatio, height * Screen.devicePixelRatio)
+
+                    // Локальная обложка остаётся на экране, пока сетевая загружается
+                    // или если сервер вернул ошибку вместо картинки.
+                    RoundedImage {
+                        objectName: "infoLocalCover"
+                        anchors.fill: parent
+                        source: page.info.localCover
+                        sourceSize: cover.pixels
+                        visible: !onlineCover.loaded
+                    }
+                    RoundedImage {
+                        id: onlineCover
+                        objectName: "infoOnlineCover"
+                        anchors.fill: parent
+                        source: page.info.cover !== page.info.localCover ? page.info.cover : ""
+                        sourceSize: cover.pixels
+                        visible: loaded
+                    }
                 }
 
                 Column {

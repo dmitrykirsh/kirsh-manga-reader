@@ -22,6 +22,13 @@ C.ApplicationWindow {
     Binding { target: Motion; property: "enabled"; value: backend.motionEnabled }
 
     readonly property bool inReader: backend.page === "reader"
+    readonly property int jobCount: backend.downloads.queueItems.length + (backend.downloads.running ? 1 : 0)
+    readonly property string downloadLabel: {
+        if (backend.downloads.queuePaused) return "На паузе · " + jobCount
+        if (backend.downloads.running) return "Загрузки · " + jobCount
+        if (backend.downloads.queueItems.some(job => job.error)) return "Ошибки загрузки"
+        return jobCount ? "Очередь · " + jobCount : "Скачать мангу"
+    }
 
     Item {
         id: shell
@@ -75,7 +82,7 @@ C.ApplicationWindow {
                 { text: "В планах", icon: "planned" }
             ]
             actions: [
-                { key: "download", text: "Скачать мангу", icon: "download" },
+                { key: "download", text: win.downloadLabel, icon: "download", badge: win.jobCount > 0 },
                 { key: "settings", text: "Настройки", icon: "settings", badge: backend.update.available === true }
             ]
             onItemActivated: (i) => backend.setTab(i)
@@ -98,4 +105,5 @@ C.ApplicationWindow {
         onActivated: libraryPage.focusSearch()
     }
     Shortcut { sequence: "Ctrl+,"; onActivated: dialogHub.openSettings() }
+    Shortcut { sequence: "Ctrl+J"; enabled: !PopupTracker.anyOpen; onActivated: dialogHub.openDownload() }
 }

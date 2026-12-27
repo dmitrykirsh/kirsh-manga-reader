@@ -7,10 +7,11 @@ import os
 import re
 import logging
 
-from natsort import natsorted
+from natsort import natsorted, ns
 
 from app.constants import VALID_EXTENSIONS, ARCHIVE_EXTENSIONS
 from app.models import MangaItem, get_chapter_groups
+from app.reading_state import read_time
 
 VOL_FOLDER_RE = re.compile(r"^(vol|том)\b", re.IGNORECASE)
 _VOLUME_NUM_RE = re.compile(r"\d+")
@@ -52,7 +53,7 @@ def classify_volume_folder(folder_path):
     """Список (имя_главы, путь), если папка тома сама состоит из нескольких глав;
     None — если это уже читаемый том (страницы или ровно один архив)."""
     try:
-        names = natsorted(os.listdir(folder_path))
+        names = natsorted(os.listdir(folder_path), alg=ns.FLOAT | ns.NOEXP)
     except Exception:
         return None
     archives = [n for n in names if os.path.isfile(os.path.join(folder_path, n)) and is_archive(n)]
@@ -101,7 +102,7 @@ def compute_local_volumes(folder_path):
     internal=True → главы внутри одного файла (различаются стартовой страницей).
     Если есть и архив, и одноимённая папка — основным считается архив."""
     try:
-        names = natsorted(os.listdir(folder_path))
+        names = natsorted(os.listdir(folder_path), alg=ns.FLOAT | ns.NOEXP)
     except Exception:
         return []
     archive_stems = {
@@ -145,7 +146,7 @@ def series_has_progress(progress, local_volumes, fallback_path):
 
 
 def find_last_progress(progress, local_volumes):
-    """Путь и данные прогресса последнего (по порядку томов) элемента, у которого он есть."""
+    """Последний открытый том. У старых записей без даты учитываем порядок томов."""
     best = None
     for entry in local_volumes:
         cands = []
@@ -155,7 +156,8 @@ def find_last_progress(progress, local_volumes):
             cands.append(entry["path"])
         for p in cands:
             prog = progress.get(p)
-            if isinstance(prog, dict) and prog.get("page", 0):
+            if (isinstance(prog, dict) and prog.get("page", 0)
+                    and (not best or read_time(prog) >= read_time(best[1]))):
                 best = (p, prog)
     return best
 
@@ -171,7 +173,7 @@ def next_sibling(current_path, root_dir):
             os.path.join(parent_dir, f) for f in os.listdir(parent_dir)
             if (os.path.isfile(os.path.join(parent_dir, f)) and is_archive(f))
             or (os.path.isdir(os.path.join(parent_dir, f)) and not f.startswith('.'))
-        ])
+        ], alg=ns.FLOAT | ns.NOEXP)
         idx = siblings.index(current_path)
         return siblings[idx + 1] if idx < len(siblings) - 1 else None
     except Exception:

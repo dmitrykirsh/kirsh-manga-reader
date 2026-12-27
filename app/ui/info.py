@@ -7,8 +7,9 @@ import logging
 
 from PyQt6.QtCore import pyqtSignal, pyqtSlot
 
+from mangadex_client import get_russian_title
 from app import info_data
-from app.models import MangaItem, get_first_page_of_chapter, get_chapter_groups
+from app.models import MangaItem, get_first_page_of_chapter, get_chapter_groups, get_custom_cover_path
 from app.ui import volumes
 from app.ui.base import Bag, P
 from app.ui.providers import cover_url
@@ -43,12 +44,28 @@ def _fmt_progress(prog):
     return (page + 1) / total, f"Страница {page + 1} из {total}"
 
 
+def _series_choice(item, current_id):
+    attrs = item["attributes"]
+    original = next(iter(attrs.get("title", {}).values()), "")
+    title = attrs.get("title", {}).get("ru") or get_russian_title(attrs) or original
+    details = []
+    if attrs.get("year"):
+        details.append(str(attrs["year"]))
+    if attrs.get("lastVolume"):
+        details.append(f"Томов: {attrs['lastVolume']}")
+    if attrs.get("lastChapter"):
+        details.append(f"Последняя глава: {attrs['lastChapter']}")
+    return {"id": item["id"], "name": title, "original": original if original != title else "",
+            "detail": "  ·  ".join(details), "current": item["id"] == current_id}
+
+
 class InfoController(Bag):
     loadingChanged = pyqtSignal()
     bannerChanged = pyqtSignal()
     titleChanged = pyqtSignal()
     originalChanged = pyqtSignal()
     coverChanged = pyqtSignal()
+    localCoverChanged = pyqtSignal()
     genresChanged = pyqtSignal()
     metaChanged = pyqtSignal()
     descriptionChanged = pyqtSignal()
@@ -64,12 +81,16 @@ class InfoController(Bag):
     isSeriesChanged = pyqtSignal()
     sourceChanged = pyqtSignal()
     keyPathChanged = pyqtSignal()
+    seriesChoicesChanged = pyqtSignal()
+    choiceBusyChanged = pyqtSignal()
+    choiceMessageChanged = pyqtSignal()
 
     loading = P(bool, "loading", loadingChanged, False)
     banner = P(str, "banner", bannerChanged, "")
     title = P(str, "title", titleChanged, "")
     original = P(str, "original", originalChanged, "")
     cover = P(str, "cover", coverChanged, "")
+    localCover = P(str, "localCover", localCoverChanged, "")
     genres = P("QVariantList", "genres", genresChanged, [])
     meta = P("QVariantList", "meta", metaChanged, [])
     description = P(str, "description", descriptionChanged, "")
@@ -85,6 +106,9 @@ class InfoController(Bag):
     isSeries = P(bool, "isSeries", isSeriesChanged, False)
     source = P(str, "source", sourceChanged, "")
     keyPath = P(str, "keyPath", keyPathChanged, "")
+    seriesChoices = P("QVariantList", "seriesChoices", seriesChoicesChanged, [])
+    choiceBusy = P(bool, "choiceBusy", choiceBusyChanged, False)
+    choiceMessage = P(str, "choiceMessage", choiceMessageChanged, "")
 
     def __init__(self, backend):
         super().__init__(backend)
@@ -94,8 +118,10 @@ class InfoController(Bag):
         self._cache_key = None
         self._local_volumes = []
         self._fetch_token = 0
+        self._choice_token = 0
         self._fetch_source = "mangadex"
-        self._v.update(loading=False, banner="", title="", original="", cover="", genres=[], meta=[],
+        self._shown_info = {}
+        self._v.update(loading=False, banner="", title="", original="", cover="", localCover="", genres=[], meta=[],
                        description="", chapters=[], chaptersSource="", status="none", rating=0,
                        volumes=[], localChapters=[], readLabel="Читать", readSub="", hasProgress=False,
                        isSeries=False, source="", keyPath="")
@@ -110,6 +136,10 @@ class InfoController(Bag):
 
     # -- вход
     def show_for(self, manga, search_title, cache_key, local_volumes):
+        # Даже показ уже закэшированной карточки отменяет результат предыдущего запроса.
+        self._fetch_token += 1
+        self.clearSeriesSearch()
+        self._shown_info = {}
         self._manga = manga
         self._search_title = search_title or manga.display_name
         self._cache_key = cache_key or manga.path
@@ -121,6 +151,10 @@ class InfoController(Bag):
         cached = info_data.load_cached_info(self._cache_key)
         if cached:
             self._render(cached)
+            if (cached.get("source") == "mangadex" and cached.get("source_id")
+                    and self._backend.config.get("mangadex_enabled", True)
+                    and info_data.cached_info_is_stale(self._cache_key)):
+                self._fetch_mangadex()
         elif self._backend.config.get("mangadex_enabled", True):
             self._fetch_mangadex()
         else:
@@ -197,7 +231,7 @@ class InfoController(Bag):
     def _render_loading(self):
         self.set("loading", True)
         self.set("banner", "")
-        self.set("title", self._manga.display_name if self._manga else "")
+        self.set("title", self._search_title)
         self.set("original", "")
         self.set("genres", [])
         self.set("meta", [])
@@ -206,12 +240,14 @@ class InfoController(Bag):
         self.set("chaptersSource", "")
         self.set("source", "")
         local = ""
-        if self._manga:
-            local = cover_url(self._manga.path, not self._manga.is_archive, self._backend.cover_version(self._manga.path))
+        if self._cache_key:
+            local = cover_url(self._cache_key, bool(self._local_volumes), self._backend.cover_version(self._cache_key))
+        self.set("localCover", local)
         self.set("cover", local)
 
     def _render(self, info):
-        title = info.get("title_ru") or info.get("title") or (self._manga.display_name if self._manga else "")
+        self._shown_info = info
+        title = info.get("title_ru") or info.get("title") or self._search_title
         original = info.get("title") or ""
         self.set("loading", False)
         self.set("banner", "")
@@ -248,21 +284,34 @@ class InfoController(Bag):
         src = "MangaDex" if info.get("source") == "mangadex" else "MyAnimeList"
         self.set("chaptersSource", src if chapters else "")
         self.set("source", src)
-        if info.get("cover_url"):
-            self.set("cover", info["cover_url"])
+        custom = os.path.isfile(get_custom_cover_path(self._cache_key))
+        offline = info.get("source") == "mangadex" and not self._backend.config.get("mangadex_enabled", True)
+        self.set("cover", self.localCover if custom or offline else info.get("cover_url") or self.localCover)
+        if info.get("feed_unavailable"):
+            self.set("banner", "MangaDex не вернул список глав. Данные о манге загружены.")
 
     # -- сеть
-    def _run_fetch(self, fn, source):
+    def _run_fetch(self, fn, source, *, manual=False):
         self._fetch_source = source
         self._fetch_token += 1
         token, key = self._fetch_token, self._cache_key
+        self.set("loading", True)
+        self.set("banner", "")
 
         def done(result, error):
             if token != self._fetch_token:
                 return  # пользователь уже открыл другую мангу/том
+            if source == "mangadex" and not self._backend.config.get("mangadex_enabled", True):
+                self.set("loading", False)
+                return
             if error is not None or result is None:
                 self._on_error(str(error) if error else "ничего не найдено")
                 return
+            if manual:
+                result["manual"] = True
+            if (result.get("feed_unavailable") and result.get("source_id") == self._shown_info.get("source_id")
+                    and self._shown_info.get("chapters")):
+                result["chapters"] = self._shown_info["chapters"]
             if key:
                 info_data.save_cached_info(key, result)
             self._render(result)
@@ -271,12 +320,19 @@ class InfoController(Bag):
 
     def _fetch_mangadex(self):
         query = self._search_title
+        volume_count = len(self._local_volumes)
+        current = self._shown_info
+        manga_id = current.get("source_id") if current.get("source") == "mangadex" else None
 
         def fetch():
-            results = info_data.search_mangadex_best(query, limit=1)
+            # Не меняем проверенную или вручную указанную привязку из-за
+            # перестановки результатов поиска на стороне MangaDex.
+            if manga_id:
+                return info_data.from_mangadex(manga_id)
+            results = info_data.search_mangadex_best(query, limit=1, volume_count=volume_count)
             return info_data.from_mangadex(results[0]["id"]) if results else None
 
-        self._run_fetch(fetch, "mangadex")
+        self._run_fetch(fetch, "mangadex", manual=bool(current.get("manual")))
 
     def _on_mangadex_disabled(self):
         self.set("loading", False)
@@ -285,7 +341,10 @@ class InfoController(Bag):
 
     def _on_error(self, message):
         self.set("loading", False)
-        if self._fetch_source == "mal":
+        if self._shown_info:
+            src = "MyAnimeList" if self._fetch_source == "mal" else "MangaDex"
+            self.set("banner", f"Не удалось обновить данные с {src}. Показана сохранённая карточка.")
+        elif self._fetch_source == "mal":
             self.set("banner", f"Не удалось загрузить данные с MyAnimeList ({message}). "
                                "MyAnimeList или Jikan сейчас недоступны. Повторите попытку позже.")
         else:
@@ -293,13 +352,64 @@ class InfoController(Bag):
                                "Нажмите «Указать ссылку» и вставьте адрес страницы на MyAnimeList.")
 
     # -- слоты
+    @pyqtSlot(result=str)
+    def seriesSearchTitle(self):
+        return self._search_title
+
+    @pyqtSlot()
+    def clearSeriesSearch(self):
+        self._choice_token += 1
+        self.set("seriesChoices", [])
+        self.set("choiceBusy", False)
+        self.set("choiceMessage", "")
+
+    @pyqtSlot(str)
+    def searchSeries(self, query):
+        self.clearSeriesSearch()
+        query = query.strip()
+        if not query or not self._manga or not self._backend.config.get("mangadex_enabled", True):
+            return
+        token, volumes_count = self._choice_token, len(self._local_volumes)
+        current = self._shown_info.get("source_id")
+        self.set("choiceBusy", True)
+
+        def find():
+            hits = info_data.search_mangadex_best(query, limit=15, volume_count=volumes_count)
+            return [_series_choice(hit, current) for hit in hits if hit.get("id")]
+
+        def done(choices, error):
+            if token != self._choice_token:
+                return
+            self.set("choiceBusy", False)
+            if not self._backend.config.get("mangadex_enabled", True):
+                return
+            if error is not None:
+                self.set("choiceMessage", "MangaDex не ответил. Повторите поиск позже.")
+            elif not choices:
+                self.set("choiceMessage", "Ничего не найдено. Попробуйте другое название.")
+            else:
+                self.set("seriesChoices", choices)
+
+        run_async(find, done)
+
+    @pyqtSlot(str)
+    def chooseSeries(self, manga_id):
+        if not self._backend.config.get("mangadex_enabled", True):
+            return
+        if not any(choice["id"] == manga_id for choice in self.seriesChoices):
+            return
+        self.clearSeriesSearch()
+        self._run_fetch(lambda: info_data.from_mangadex(manga_id), "mangadex", manual=True)
+
     @pyqtSlot()
     def refresh(self):
         if self._manga is None:
             return
-        info_data.clear_cached_info(self._cache_key)
-        self._render_loading()
-        if self._backend.config.get("mangadex_enabled", True):
+        # До успешного ответа оставляем и кэш, и отображаемые данные на месте.
+        current = self._shown_info
+        if current.get("source") == "mal" and current.get("source_id"):
+            self._run_fetch(lambda: info_data.from_mal(current["source_id"]), "mal", manual=True)
+        elif self._backend.config.get("mangadex_enabled", True):
             self._fetch_mangadex()
         else:
             self._on_mangadex_disabled()
@@ -309,9 +419,11 @@ class InfoController(Bag):
         url = (url or "").strip()
         if not url or self._manga is None:
             return
-        self._render_loading()
         title = self._search_title
-        self._run_fetch(lambda: info_data.from_mal_smart(url, title), "mal")
+        if self._backend.config.get("mangadex_enabled", True):
+            self._run_fetch(lambda: info_data.from_mal_smart(url, title), "mal", manual=True)
+        else:
+            self._run_fetch(lambda: info_data.from_mal(url), "mal", manual=True)
 
     @pyqtSlot(str)
     def setStatus(self, key):

@@ -80,12 +80,14 @@ Item {
                 TapHandler {
                     id: segTap
                     gesturePolicy: TapHandler.ReleaseWithinBounds
-                    onTapped: { root.currentIndex = index; root.activated(index) }
+                    // Состояние хранит родитель. Присваивание сюда разорвёт привязку
+                    // currentIndex, например при автоопределении сайта по новой ссылке.
+                    onTapped: root.activated(index)
                 }
             }
         }
     }
-    Keys.onLeftPressed: if (root.currentIndex > 0) { root.currentIndex--; root.activated(root.currentIndex) }
-    Keys.onRightPressed: if (root.currentIndex < root.model.length - 1) { root.currentIndex++; root.activated(root.currentIndex) }
+    Keys.onLeftPressed: if (root.currentIndex > 0) root.activated(root.currentIndex - 1)
+    Keys.onRightPressed: if (root.currentIndex < root.model.length - 1) root.activated(root.currentIndex + 1)
     FocusRing { baseRadius: Theme.rSm + 4 }
 }

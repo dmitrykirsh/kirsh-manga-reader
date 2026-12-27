@@ -16,6 +16,10 @@ def _probe_sizes(manga, total):
     out = []
     for idx in range(total):
         w, h = 800, 1200
+        known = manga.get_page_size(idx)  # PDF: размер без отрисовки страницы
+        if known:
+            out.append(list(known))
+            continue
         data = manga.get_page_data(idx)
         if data:
             buf = QBuffer()
@@ -35,6 +39,9 @@ class ReaderController(Bag):
     pageCountChanged = pyqtSignal()
     pageChanged = pyqtSignal()
     webtoonChanged = pyqtSignal()
+    rtlChanged = pyqtSignal()
+    bookmarksChanged = pyqtSignal()
+    bookmarkedChanged = pyqtSignal()
     genChanged = pyqtSignal()
     chaptersChanged = pyqtSignal()
     chapterNameChanged = pyqtSignal()
@@ -53,6 +60,9 @@ class ReaderController(Bag):
     pageCount = P(int, "pageCount", pageCountChanged, 0)
     page = P(int, "page", pageChanged, 0)
     webtoon = P(bool, "webtoon", webtoonChanged, False)
+    rtl = P(bool, "rtl", rtlChanged, False)
+    bookmarks = P("QVariantList", "bookmarks", bookmarksChanged, [])
+    bookmarked = P(bool, "bookmarked", bookmarkedChanged, False)
     gen = P(int, "gen", genChanged, 0)
     chapters = P("QVariantList", "chapters", chaptersChanged, [])
     chapterName = P(str, "chapterName", chapterNameChanged, "")
@@ -70,7 +80,10 @@ class ReaderController(Bag):
         self._starts = []      # (page, name) начала глав внутри файла
         self._series_paths = []  # пути глав всей серии по порядку — для nextChapter() через границу тома
         self._sibling = None
+        self._direction_key = None
+        self._marked_pages = set()
         self._v.update(active=False, title="", pageCount=0, page=0, webtoon=False, gen=0,
+                       rtl=False, bookmarks=[], bookmarked=False,
                        chapters=[], chapterName="", hasNext=False, chapterEnd=False, sizes=[],
                        hintVisible=False, volumeName="")
 
@@ -112,6 +125,9 @@ class ReaderController(Bag):
         # по отдельным файлам (а не одним томом с внутренними главами) кнопка
         # «Оглавление» просто не появлялась, хотя переходить было куда.
         self._series_paths = self._build_series_chapters(manga.path, series_volumes or [])
+        series_dir = self._backend._series_dir_for(manga.path) if self._series_paths else None
+        self._direction_key = series_dir or manga.path
+        self.set("rtl", self._backend.config.get("rtl_mode", {}).get(self._direction_key) is True)
 
         want_webtoon = force_webtoon if force_webtoon is not None else self._backend.get_webtoon_pref(manga.path)
         self._sibling = self._next_series_path() or volumes.next_sibling(manga.path, self._backend.config.get("root_dir"))
@@ -141,6 +157,7 @@ class ReaderController(Bag):
         self.set("hintVisible", bool(self._backend.config.get("show_navigation_hint", True)))
         self.set("active", True)
         self.set("page", start_page)
+        self._refresh_bookmarks()
         self._refresh_position()
         if want_webtoon:
             self._probe()
@@ -199,6 +216,7 @@ class ReaderController(Bag):
     # -- позиция
     def _refresh_position(self):
         page = self.get("page", 0)
+        self.set("bookmarked", page in self._marked_pages)
         name = ""
         end = False
         for start, n in self._starts:
@@ -213,6 +231,78 @@ class ReaderController(Bag):
         self.set("chapterName", name)
         self.set("chapterEnd", end)
         self.set("hasNext", has_next)
+
+    # Закладки храним отдельно для каждого файла. В списке они идут в порядке
+    # томов и страниц, независимо от направления листания.
+    def _refresh_bookmarks(self):
+        stored = self._backend.config.get("bookmarks", {})
+        books = {entry["path"]: entry["name"] for entry in self._series_paths}
+        books.setdefault(self._manga.path, self._manga.display_name)
+        rows = []
+        for path, label in books.items():
+            saved = stored.get(path, [])
+            pages = {p for p in saved if type(p) is int and 0 <= p < 2**31} if isinstance(saved, list) else set()
+            current = path == self._manga.path
+            if current:
+                self._marked_pages = pages
+            for number in sorted(pages):
+                name = label
+                if current and self._starts:
+                    chapter = next((n for start, n in reversed(self._starts) if start <= number), "")
+                    if chapter:
+                        name = f"{label} · {chapter}" if len(books) > 1 else chapter
+                rows.append({"name": name, "page": number, "path": path, "current": current})
+        self.set("bookmarks", rows)
+        self.set("bookmarked", self.page in self._marked_pages)
+
+    def _save_bookmarks(self, path, pages):
+        stored = self._backend.config.setdefault("bookmarks", {})
+        if pages:
+            stored[path] = sorted(pages)
+        else:
+            stored.pop(path, None)
+        self._refresh_bookmarks()
+        self._backend.save_config()
+
+    @pyqtSlot()
+    def toggleBookmark(self):
+        if self.active and self.pageCount:
+            self._save_bookmarks(self._manga.path, self._marked_pages ^ {self.page})
+
+    @pyqtSlot(str, int)
+    def removeBookmark(self, path, page):
+        if not self.active:
+            return
+        pages = {mark["page"] for mark in self.bookmarks if mark["path"] == path}
+        if page in pages:
+            self._save_bookmarks(path, pages - {page})
+
+    @pyqtSlot(str, int)
+    def openBookmark(self, path, page):
+        if not self.active or not any(m["path"] == path and m["page"] == page for m in self.bookmarks):
+            return
+        current = path == self._manga.path
+        manga = self._manga if current else MangaItem(path)
+        if page >= len(manga.pages) or not os.path.exists(path):
+            self._backend.toast("error", "Страница закладки больше недоступна.")
+            return
+        if current:
+            self.jumpTo(page)
+        else:
+            self._backend.open_manga(manga, start_page=page, force_webtoon=self.webtoon)
+            self._backend.report_progress(path, page, len(manga.pages))
+
+    @pyqtSlot()
+    def toggleRtl(self):
+        if not self.active or self.webtoon:
+            return
+        prefs = self._backend.config.setdefault("rtl_mode", {})
+        self.set("rtl", not self.rtl)
+        if self.rtl:
+            prefs[self._direction_key] = True
+        else:
+            prefs.pop(self._direction_key, None)
+        self._backend.save_config()
 
     def _probe(self):
         manga, gen = self._manga, self._gen
@@ -241,7 +331,7 @@ class ReaderController(Bag):
     def jumpTo(self, page):
         """Прыжок (оглавление, слайдер): меняет страницу и сообщает QML прокрутить ленту."""
         self.setPage(page)
-        self.pageJump.emit(int(page))
+        self.pageJump.emit(self.page)
 
     @pyqtSlot()
     def nextPage(self):

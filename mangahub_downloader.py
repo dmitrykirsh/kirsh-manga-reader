@@ -1,308 +1,397 @@
 import os
 import re
-import time
 import json
-import shutil
 import logging
 from pathlib import Path
+from threading import Event
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
 from download_base import BaseDownloadThread
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+# Домены из объявлений MangaHub: https://t.me/MangaHuber/13 и https://t.me/MangaHuber/16
+HUB_DEFAULT = "minthub.one"
+HUB_HOSTS = (HUB_DEFAULT, "inkyhub.one", "v5.mangahub.one", "mangahub.ru")
+_legacy_disconnected = Event()
+
+
+def hub_auth_host(domain):
+    """Запоминаем переход со старого адреса на время работы приложения."""
+    if domain not in HUB_HOSTS or (domain == "mangahub.ru" and _legacy_disconnected.is_set()):
+        return HUB_DEFAULT
+    return domain
+
+
+def hub_cookie_path(host):
+    if host not in HUB_HOSTS:
+        raise ValueError("Неизвестный адрес MangaHub.")
+    folder = Path(os.environ.get('LOCALAPPDATA', '')) / 'KirshMangaReader'
+    filename = "mangahub_cookies.json" if host == "mangahub.ru" else f"mangahub_cookies_{host}.json"
+    return folder / filename
+
+
+class HubPageError(RuntimeError):
+    """Сайт вернул отказ или страницу проверки вместо каталога/читалки."""
+
+
+class HubPageMissing(HubPageError):
+    """Отдельная страница отсутствует, остальные главы могут быть доступны."""
+
+
+def _hub_page(response, host):
+    """Даже при HTTP 200 вместо результатов поиска или глав может прийти проверка."""
+    page = BeautifulSoup(response.content, 'html.parser')
+    title = page.title.get_text(strip=True).lower() if page.title else ""
+    if "о нет" in title and "anubis" in page.get_text(" ", strip=True).lower():
+        raise HubPageError(f"{host}: доступ запрещён (Anubis). Сайт не отдал запрошенную страницу.")
+    if ("проверяем, что вы не бот" in title or "making sure you're not a bot" in title
+            or page.select_one('#anubis_challenge, script[src*="/.within.website/"]')):
+        raise HubPageError(f"{host} требует проверки в браузере (Anubis). "
+                           "Откройте «Войти в аккаунт» для этого сайта и повторите после проверки.")
+    if response.status_code in (404, 410):
+        raise HubPageMissing(f"{host}: страница недоступна (HTTP {response.status_code}).")
+    if response.status_code != 200:
+        raise HubPageError(f"{host}: сервер вернул HTTP {response.status_code}.")
+    if page.find("input", attrs={"name": "confirm_age[_token]"}):
+        raise HubPageError(f"{host} запрашивает подтверждение возраста в браузере.")
+    return page
+
+
+def hub_search_page(query):
+    """Поиск через тот же домен и сохранённый сеанс, что и в загрузчике."""
+    saved = [host for host in HUB_HOSTS if host == hub_auth_host(host) and hub_cookie_path(host).is_file()]
+    loader = MangaHubDownloadThread(f"https://{HUB_DEFAULT}/", "")
+    try:
+        for host in sorted(saved, key=lambda h: hub_cookie_path(h).stat().st_mtime, reverse=True):
+            loader._use_host(host)
+            if loader._load_cookies():
+                break
+        else:
+            loader._use_host(HUB_DEFAULT)
+        page = loader._page("/search", params={"query": query})
+        return page, loader.base
+    finally:
+        loader.session.close()
 
 
 class MangaHubDownloadThread(BaseDownloadThread):
-    """Загрузчик для mangahub.ru.
+    """Читает серверный HTML MangaHub. Сессии разных доменов не смешиваются."""
 
-    В отличие от MangaLib, это не SPA с отдельным API-доменом и Bearer-
-    токеном — список глав и сама читалка отдаются обычным серверным HTML
-    (проверено вручную requests.get() без JS: и /title/<slug>/chapters, и
-    /read/<id> уже содержат готовые данные). Картинки лежат на *.statichub.org
-    и скачиваются без Referer и без кук. Поэтому авторизация тут нужна не
-    как у MangaLib (токен для каждого запроса), а как у ReadManga/Com-X —
-    опциональные куки для приватного/18+ контента. Раз для проверенных манг
-    ничего скачивать без входа не потребовалось, вход запрашиваем только
-    если список глав реально оказался пуст, а не всегда наперёд.
-    """
-
-    def __init__(self, url, dest_root, output_format="Папки с картинками"):
-        url = url.rstrip('/')
-        super().__init__(url, dest_root, output_format=output_format)
-
-        self.headers = {
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Referer": "https://mangahub.ru/",
-        }
-
+    def __init__(self, url, dest_root, output_format="Папки с картинками", chapter_filter=None):
+        super().__init__(url.rstrip('/'), dest_root, output_format=output_format, chapter_filter=chapter_filter)
+        parsed = urlparse(self.url)
+        if (parsed.scheme not in ("https", "http") or parsed.hostname not in HUB_HOSTS
+                or parsed.username is not None or parsed.port not in (None, 443) or "\\" in self.url):
+            raise ValueError("Нужна ссылка на официальный сайт MangaHub.")
+        self._use_host(hub_auth_host(parsed.hostname))
         self.manga_name = None
-        self.chapters = []  # [{'id', 'vol', 'num', 'name'}]
+        self.chapters = []
+        self.empty_reason = ""
+        self._manual_confirm = False
 
-        cookies_dir = Path(os.environ.get('LOCALAPPDATA', '')) / 'KirshMangaReader'
-        cookies_dir.mkdir(parents=True, exist_ok=True)
-        self._cookies_file = cookies_dir / 'mangahub_cookies.json'
+    def _use_host(self, host):
+        self.domain = host
+        self.base = f"https://{host}"
+        # Сервер отдаёт HTML обычному HTTP-клиенту. Не представляемся браузером.
+        self.headers = {"Referer": self.base + "/"}
+        self._cookies_file = hub_cookie_path(host)
+        self.session.cookies.clear()
         self._cookies_loaded = False
 
+    def _set_cookies(self, cookies):
+        for c in cookies:
+            domain = (c.get("domain") or self.domain).lstrip(".").lower()
+            if domain != self.domain and not (self.domain == "v5.mangahub.one" and domain == "mangahub.one"):
+                continue
+            self.session.cookies.set(c["name"], c["value"], domain=self.domain, secure=True,
+                                     path=c.get("path") or "/", expires=c.get("expiry"))
+        self._cookies_loaded = any(not c.is_expired() for c in self.session.cookies)
+        return self._cookies_loaded
+
     def _load_cookies(self):
-        if self._cookies_file.exists():
+        if self._cookies_file.is_file():
             try:
-                with open(self._cookies_file, 'r', encoding='utf-8') as f:
-                    cookies = json.load(f)
-                for c in cookies:
-                    self.session.cookies.set(c['name'], c['value'])
-                self._cookies_loaded = True
-                return True
-            except Exception as e:
-                logging.error(f"Не удалось загрузить куки mangahub.ru: {e}")
+                return self._set_cookies(json.loads(self._cookies_file.read_text(encoding="utf-8")))
+            except (ValueError, KeyError, TypeError, OSError, AttributeError):
+                logging.warning("Не удалось прочитать сеанс MangaHub для %s", self.domain)
         return False
 
-    # Как и в ReadManga/MintManga, конкретное имя куки авторизации заранее
-    # не известно — держим кнопку "Я вошёл" как надёжный запасной вариант.
-    KNOWN_AUTH_COOKIES = ('remember_web', 'mhub_session', 'session', 'auth_token')
+    def _page(self, path, params=None):
+        self.check_cancelled()
+        try:
+            response = self.session.get(self.base + path, params=params, headers=self.headers, timeout=(6, 20))
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            # Новый официальный адрес нужен именно при обрыве связи со старым.
+            # При отказе сайта или ошибке сертификата запросы не повторяем.
+            tls = isinstance(exc, requests.exceptions.SSLError)
+            if self.domain == "mangahub.ru" and (not tls or "UNEXPECTED_EOF_WHILE_READING" in str(exc)):
+                _legacy_disconnected.set()
+                self._use_host(HUB_DEFAULT)
+                self._load_cookies()
+                return self._page(path, params)
+            reason = "ошибка TLS" if tls else "не удалось установить соединение"
+            raise HubPageError(f"{self.domain}: {reason}.") from exc
+        final_url = getattr(response, "url", None)
+        if isinstance(final_url, str) and final_url:
+            final = urlparse(final_url)
+            if final.scheme != "https" or final.netloc != self.domain:
+                raise HubPageError(f"{self.domain}: сайт перенаправил запрос на другой адрес.")
+        return _hub_page(response, self.domain)
 
     def confirm_manual_auth(self):
-        """Вызывается из UI (кнопка "Я вошёл — продолжить")."""
         self._manual_confirm = True
 
-    def auth_via_browser(self):
+    def _auth_via_browser(self):
         from browser_driver import launch_authenticated_browser
 
-        self._manual_confirm = False
-        self._cancel_requested = False
+        self._cookies_loaded = False
         driver = None
         try:
             self.status.emit("Открываю браузер для авторизации...")
-            driver, browser_name = launch_authenticated_browser()
-            driver.get("https://mangahub.ru/login")
-
-            self.status.emit("Войдите в аккаунт в браузере. Программа ждёт...")
-            for i in range(180):
-                time.sleep(1)
-                if self._cancel_requested:
-                    self.status.emit("Авторизация отменена")
-                    try:
-                        driver.quit()
-                    except Exception:
-                        pass
-                    self._cookies_loaded = False
+            driver, _ = launch_authenticated_browser(edge_only=self.edge_only)
+            driver.set_page_load_timeout(30)
+            driver.get(self.base + "/login")
+            self.status.emit(f"Войдите на {self.domain}, затем нажмите «Я вошёл».")
+            for _ in range(180):
+                if self._cancel_event.wait(1):
                     return False
-                if self._manual_confirm:
-                    self.status.emit("Подтверждено вручную, сохраняю куки...")
-                    break
-                try:
-                    cookies = driver.get_cookies()
-                except Exception as e:
-                    err_text = str(e).lower()
-                    if 'no such window' in err_text or 'target window' in err_text or 'disconnected' in err_text:
-                        self.status.emit("Окно браузера закрыто. Авторизация отменена.")
-                        self._cookies_loaded = False
-                        return False
-                    cookies = []
-                if any(c.get('name') in self.KNOWN_AUTH_COOKIES for c in cookies):
-                    self.status.emit("Авторизация обнаружена!")
-                    break
-                if i % 10 == 0 and i > 0:
-                    self.status.emit(f"Ожидание входа... {i} сек (или нажмите «Я вошёл»)")
-            else:
-                self.status.emit("Время ожидания истекло")
-                try:
-                    driver.quit()
-                except Exception as e:
-                    logging.debug(f"driver.quit() после таймаута: {e}")
-                self._cookies_loaded = False
-                return False
-
-            cookies = driver.get_cookies()
-            with open(self._cookies_file, 'w', encoding='utf-8') as f:
-                json.dump(cookies, f)
-            for c in cookies:
-                self.session.cookies.set(c['name'], c['value'])
-            try:
-                driver.quit()
-            except Exception as e:
-                logging.debug(f"driver.quit() после успешной авторизации: {e}")
-
-            self.status.emit("Куки сохранены")
-            self._cookies_loaded = True
-            return True
-
-        except Exception as e:
-            self.status.emit(f"Ошибка: {str(e)[:100]}")
-            self.error.emit(f"Ошибка авторизации. {str(e)[:200]}")
+                current = urlparse(driver.current_url)
+                if current.scheme != "https" or current.netloc != self.domain:
+                    continue
+                title = (driver.title or "").lower()
+                if "проверяем, что вы не бот" in title or "о нет!" in title or "making sure you're not a bot" in title:
+                    self._manual_confirm = False
+                    continue
+                cookies = driver.get_cookies()
+                # Гостевые session/mhub_session выдаются до входа.
+                confirmed = any(c.get("name", "").startswith(("remember_web", "auth_token")) for c in cookies)
+                if not (confirmed or self._manual_confirm):
+                    continue
+                self._manual_confirm = False
+                self.session.cookies.clear()
+                if not self._set_cookies(cookies):
+                    self.status.emit("Сайт ещё не выдал сеанс. Завершите вход и повторите подтверждение.")
+                    continue
+                self._cookies_file.parent.mkdir(parents=True, exist_ok=True)
+                self._cookies_file.write_text(json.dumps(cookies), encoding="utf-8")
+                self.status.emit("Сеанс сохранён")
+                return True
+            self.status.emit("Время ожидания входа истекло")
+            return False
+        except Exception as exc:
+            self._cookies_loaded = False
+            self.status.emit(f"Не удалось войти на {self.domain}.")
+            logging.warning("Вход в MangaHub завершился с ошибкой %s", type(exc).__name__)
+            return False
+        finally:
             if driver:
                 try:
                     driver.quit()
                 except Exception:
                     pass
-            self._cookies_loaded = False
-            return False
 
     def get_manga_name(self, slug):
-        resp = self.session.get(f"https://mangahub.ru/title/{slug}", headers=self.headers, timeout=15)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Сервер вернул {resp.status_code}")
-        page = BeautifulSoup(resp.content, 'html.parser')
-        h1 = page.find('h1', class_="mb-1")
+        page = self._page(f"/title/{slug}")
+        h1 = page.find('h1', class_="mb-1") or page.find('h1')
         name = h1.get_text(strip=True) if h1 else slug
-        name = re.sub(r'[\\/*?:"<>|]', '_', name)
-        self.manga_name = re.sub(r'[×★✓✔✘®™©]', '_', name)
+        self.manga_name = self.safe_name(re.sub(r'[×★✓✔✘®™©]', '_', name))
 
     def get_chapters(self, slug):
-        resp = self.session.get(f"https://mangahub.ru/title/{slug}/chapters", headers=self.headers, timeout=15)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Сервер вернул {resp.status_code}")
-        page = BeautifulSoup(resp.content, 'html.parser')
+        page = self._page(f"/title/{slug}/chapters")
 
-        chapters = []
-        for div in page.find_all('div', class_="detail-chapter"):
-            bookmark = div.find('bookmark-progress')
-            if not bookmark or not bookmark.get('item-id'):
-                continue
+        # Строку главы ищем по <bookmark-progress item-id>, а не по классу обёртки:
+        # класс сайт уже менял (detail-chapter → detail-item), и парсер находил 0 глав.
+        # item-number — порядковый номер в списке (93 для «Том 10. Глава 71»), поэтому
+        # годится для сортировки, а номер главы для имени папки берём из названия.
+        chapters, seen = [], set()
+        for bookmark in page.find_all('bookmark-progress', attrs={'item-id': True}):
+            row = bookmark.find_parent(attrs={'data-item-number': True}) or bookmark.parent
             chapter_id = bookmark['item-id']
-            num = bookmark.get('item-number', '0')
+            if not chapter_id.isdigit() or chapter_id in seen:
+                continue
+            seen.add(chapter_id)
+            order = bookmark.get('item-number') or (row.get('data-item-number') if row else None) or '0'
 
-            a_tag = div.find('a', href=re.compile(r'^/read/\d+$'))
-            title_text = a_tag.get_text(" ", strip=True) if a_tag else f"Глава {num}"
-            vol_match = re.search(r'Том\s*(\d+)', title_text)
+            a_tag = row.find('a', href=re.compile(r'^/read/\d+$')) if row else None
+            title_text = " ".join(a_tag.get_text(" ", strip=True).split()) if a_tag else f"Глава {order}"
+            vol_match = re.search(r'Том\s*(\d+)', title_text, re.I)
             vol = vol_match.group(1) if vol_match else '0'
+            ch_match = re.search(r'Глава\s*(\d+(?:[.,]\d+)?)', title_text, re.I)
+            num = ch_match.group(1).replace(',', '.') if ch_match else self.safe_name(order)
 
-            chapters.append({'id': chapter_id, 'vol': vol, 'num': num, 'name': title_text})
+            try:
+                order_key = float(order)
+            except ValueError:
+                order_key = 0.0
+            chapters.append({'id': chapter_id, 'vol': vol, 'num': num, 'name': title_text, 'order': order_key})
 
-        chapters.reverse()  # страница отдаёт от новых глав к старым
+        chapters.sort(key=lambda c: c['order'])  # страница отдаёт от новых глав к старым
+        # У дополнительных материалов может быть тот же номер главы. В фильтре
+        # сохраняем настоящий номер, различаем только пути на диске.
+        used = set()
+        for ch in chapters:
+            key = ch['vol'], ch['num']
+            ch['folder'] = ch['num'] if key not in used else f"{ch['num']}_{ch['id']}"
+            used.add(key)
         self.chapters = chapters
-
-    def _confirm_age_gate(self, url, page):
-        """18+ тайтлы вместо читалки отдают страницу "Подтверждение
-        возраста" — обычную форму с CSRF-токеном (см. confirm_age[_token]),
-        а не проверку логина. Отправляем её сами через POST с
-        dismissAlways=1; сайт в ответ ставит куку confirm_age в self.session,
-        и дальше все страницы читалки в рамках этого запуска открываются
-        нормально — заходить в аккаунт для этого не нужно."""
-        token_input = page.find('input', attrs={'name': 'confirm_age[_token]'})
-        if not token_input or not token_input.get('value'):
-            return page
-
-        self.session.post(url, headers=self.headers, timeout=20, data={
-            'confirm_age[_token]': token_input['value'],
-            'confirm_age[dismissAlways]': '1',
-        })
-        resp = self.session.get(url, headers=self.headers, timeout=20)
-        return BeautifulSoup(resp.content, 'html.parser')
+        # Пустой список бывает и без всякой авторизации — например, «Главы удалены по
+        # требованию правообладателя». Такое сообщение сайта показываем как есть.
+        blank = page.select_one('sort-list .blankslate') or page.select_one('.blankslate')
+        self.empty_reason = " ".join(blank.get_text(" ", strip=True).split()) if blank and not chapters else ""
 
     def _download_chapter_pages(self, chapter_id, folder):
-        url = f"https://mangahub.ru/read/{chapter_id}"
-        resp = self.session.get(url, headers=self.headers, timeout=20)
-        if resp.status_code != 200:
-            logging.error(f"Глава {chapter_id}: HTTP {resp.status_code}")
-            return 0
-
-        page = BeautifulSoup(resp.content, 'html.parser')
+        path = f"/read/{chapter_id}"
+        page = self._page(path)
         scans = page.find_all('reader-scan')
         if not scans:
-            page = self._confirm_age_gate(url, page)
-            scans = page.find_all('reader-scan')
+            return 0, 0
 
         saved = 0
         for i, scan in enumerate(scans, 1):
+            self.check_cancelled()
             img = scan.find('img')
             src = (img.get('data-src') or img.get('src')) if img else None
             if not src:
-                continue
-            if src.startswith('//'):
-                src = 'https:' + src
+                break
+            src = urljoin(self.base + path, src)
+            parsed = urlparse(src)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+                break
+            ext = Path(parsed.path).suffix.lower()
+            if ext not in ('.jpg', '.jpeg', '.png', '.webp', '.gif'):
+                ext = '.jpg'
 
-            ext = src.split('?')[0].split('.')[-1][:4].lower()
-            if ext not in ('jpg', 'jpeg', 'png', 'webp', 'gif'):
-                ext = 'jpg'
-
-            for attempt in range(5):
+            for attempt in range(3):
+                self.check_cancelled()
                 try:
                     img_resp = requests.get(src, headers=self.headers, timeout=30)
-                    if img_resp.status_code == 200:
-                        (folder / f"{i:03d}.{ext}").write_bytes(img_resp.content)
+                except requests.RequestException:
+                    if attempt == 2:
+                        raise
+                else:
+                    if img_resp.status_code == 200 and self.valid_image(img_resp.content):
+                        (folder / f"{i:03d}{ext}").write_bytes(img_resp.content)
                         saved += 1
                         break
-                    logging.warning(f"Страница {i} ({src}): HTTP {img_resp.status_code}")
-                except Exception as e:
-                    logging.warning(f"Страница {i} ({src}): {e}")
-                time.sleep(1)
-            time.sleep(0.2)
+                    if img_resp.status_code in (401, 403, 451):
+                        raise HubPageError(f"{parsed.hostname}: нет доступа к странице {i} (HTTP {img_resp.status_code}).")
+                    if img_resp.status_code == 200:
+                        # Так же различаем HTTP 200 с проверкой Anubis на CDN.
+                        _hub_page(img_resp, parsed.hostname)
+                        break
+                    if img_resp.status_code != 429 and img_resp.status_code < 500:
+                        break
+                if attempt < 2:
+                    self.wait_before_retry(1 + attempt)
+            if saved < i:
+                break
+            if i < len(scans):
+                self.wait_before_retry(0.2)
 
-        return saved
+        return saved, len(scans)
 
-    def run(self):
-        try:
+    def _slug(self):
+        match = re.fullmatch(r'/title/([a-zA-Z0-9_-]+)(?:/chapters)?/?', urlparse(self.url).path)
+        return match.group(1) if match else ''
+
+    def list_chapters(self):
+        slug = self._slug()
+        if not slug:
+            raise ValueError(f"Нужна ссылка на страницу манги вида {self.base}/title/…")
+        self._load_cookies()
+        self.get_chapters(slug)
+        if not self.chapters and self.empty_reason:
+            raise RuntimeError(self.empty_reason)
+        return [{"key": c['id'], "label": c['name'], "number": c['num']} for c in self.chapters]
+
+    def _run_download(self):
+        with self.download_workspace() as workspace:
+            slug = self._slug()
+            if not slug:
+                self.error.emit(f"Нужна ссылка на страницу манги вида {self.base}/title/…")
+                return
+
             self._load_cookies()
-
-            slug = self.url.split('/title/')[1].split('/')[0].split('?')[0]
-            slug = re.sub(r'[^a-zA-Z0-9_\-]', '', slug)
-
             self.status.emit("Получение информации о манге...")
             self.get_manga_name(slug)
             self.get_chapters(slug)
 
+            if not self.chapters and self.empty_reason:
+                self.error.emit(f"MangaHub: {self.empty_reason}")
+                return
+
             if not self.chapters and not self._cookies_loaded:
                 self.status.emit("Главы не найдены — возможно, нужна авторизация")
-                self.need_auth.emit()
-
-                max_wait_seconds = 180
-                waited_seconds = 0
-                while not self._cookies_loaded:
-                    if self._cancel_requested:
-                        self.status.emit("Скачивание отменено")
-                        return
-                    time.sleep(0.5)
-                    waited_seconds += 0.5
-                    if waited_seconds >= max_wait_seconds:
-                        self.error.emit("Время ожидания авторизации истекло. Попробуйте снова.")
-                        return
-
+                if not self._wait_for_auth():
+                    self.error.emit("Вход в MangaHub не выполнен.")
+                    return
                 self.get_chapters(slug)
 
             if not self.chapters:
                 self.error.emit("Главы не найдены")
                 return
 
-            manga_path = Path(self.dest_root) / self.manga_name
-            manga_path.mkdir(parents=True, exist_ok=True)
+            chapters = self.filter_chapters(self.chapters, lambda c: c['num'], lambda c: c['id'])
+            if not chapters:
+                self.error.emit(f"Не найдено: {self.describe_filter()}. На сайте главы "
+                                f"{self.chapters[0]['num']}–{self.chapters[-1]['num']}.")
+                return
+
+            manga_path = self.output_path(self.manga_name)
 
             chapter_folders = []
-            total = len(self.chapters)
-            for idx, ch in enumerate(self.chapters, 1):
-                if self._cancel_requested:
-                    self.status.emit("Скачивание отменено")
-                    return
+            failed_chapters = []
+            total = len(chapters)
+            for idx, ch in enumerate(chapters, 1):
+                self.check_cancelled()
                 self.progress.emit(idx, total, ch['name'])
                 self.status.emit(f"Скачивание: {ch['name']}")
 
-                chapter_folder = manga_path / f"vol{ch['vol']}" / ch['num']
+                chapter_folder = workspace / f"vol{ch['vol']}" / ch['folder']
                 chapter_folder.mkdir(parents=True, exist_ok=True)
-                chapter_folders.append(chapter_folder)
 
-                saved = self._download_chapter_pages(ch['id'], chapter_folder)
-                if saved == 0:
-                    logging.error(f"Глава {ch['name']}: не удалось скачать ни одной страницы")
+                try:
+                    saved, pages = self._download_chapter_pages(ch['id'], chapter_folder)
+                except HubPageMissing as exc:
+                    failed_chapters.append(f"{ch['name']}: {exc}")
+                    continue
+                except HubPageError as exc:
+                    if not chapter_folders:
+                        raise
+                    failed_chapters.append(f"{ch['name']}: {exc}")
+                    failed_chapters.extend(c["name"] for c in chapters[idx:])
+                    break
+                except requests.RequestException as e:
+                    logging.warning("MangaHub: %s: %s", ch['name'], type(e).__name__)
+                    failed_chapters.append(ch['name'])
+                    continue
+                if not self.publish_chapter(manga_path, chapter_folder, saved, pages):
+                    failed_chapters.append(f"{ch['name']} ({saved}/{pages} стр.)")
+                else:
+                    chapter_folders.append(chapter_folder)
 
-                time.sleep(0.3)
+                if idx < total:
+                    self.wait_before_retry(0.3)
+
+            self.check_cancelled()
+            if not chapter_folders:
+                sample = ", ".join(failed_chapters[:3])
+                self.error.emit(f"Не удалось полностью скачать ни одной главы. {sample}")
+                return
+
+            if failed_chapters:
+                sample = "; ".join(failed_chapters[:5]) + ("…" if len(failed_chapters) > 5 else "")
+                self.warning.emit(f"Не скачалось {len(failed_chapters)} из {total} глав ({sample}). "
+                                  "Остальное скачано — повторите скачивание позже для недостающих глав.")
 
             if self.output_format == "CBZ (архив)":
                 self.status.emit("Упаковка в CBZ...")
-                self.pack_chapters_to_cbz(
-                    manga_path.parent / f"{self.manga_name}.cbz",
+                manga_path = self.pack_chapters_to_cbz(
+                    self.output_path(f"{self.manga_name}.cbz"),
                     chapter_folders,
                     lambda folder: f"{folder.parent.name}/{folder.name}"
                 )
-                if manga_path.exists():
-                    shutil.rmtree(manga_path, ignore_errors=True)
 
-            self.finished.emit(self.manga_name, str(manga_path))
-
-        except Exception as e:
-            self.error.emit(str(e))
+            self.downloaded.emit(self.manga_name, str(manga_path))

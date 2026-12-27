@@ -3,11 +3,12 @@
 import os
 import logging
 
-from natsort import natsorted
+from natsort import natsorted, ns
 from PyQt6.QtCore import QAbstractListModel, QModelIndex, Qt, QByteArray
 
 from app.constants import VALID_EXTENSIONS, ARCHIVE_EXTENSIONS
 from app.models import MangaItem
+from app.reading_state import read_time
 from app.ui import volumes
 from app.ui.providers import cover_url
 
@@ -15,10 +16,12 @@ STATUS_LABELS = {
     "none": "Без статуса", "reading": "Читаю", "completed": "Прочитано",
     "planned": "В планах", "dropped": "Брошено",
 }
+SORTS = ("name", "name_desc", "rating", "progress", "recent", "modified")
 
 
-def folder_progress(progress, folder_path):
+def _folder_stats(progress, folder_path):
     total = read = 0
+    latest = 0
     try:
         for root, dirs, files in os.walk(folder_path):
             has_images = any(f.lower().endswith(VALID_EXTENSIONS) for f in files)
@@ -35,23 +38,41 @@ def folder_progress(progress, folder_path):
                 data = progress.get(p)
                 if isinstance(data, dict):
                     read += min(data.get("page", 0) + 1, pages)
+                    latest = max(latest, read_time(data))
     except Exception as e:
         logging.error(f"Ошибка подсчёта прогресса папки {folder_path}: {e}")
-    return read, total
+    return read, total, latest
+
+
+def folder_progress(progress, folder_path):
+    return _folder_stats(progress, folder_path)[:2]
 
 
 def _meta(config, path):
     m = config.get("metadata", {}).get(path, {})
-    return m.get("status", "none"), m.get("rating")
+    if not isinstance(m, dict):
+        return "none", 0
+    status = m.get("status")
+    try:
+        rating = int(m.get("rating") or 0)
+    except (ValueError, TypeError, OverflowError):
+        rating = 0
+    return (status if isinstance(status, str) and status in STATUS_LABELS else "none",
+            rating if 1 <= rating <= 5 else 0)
 
 
-def _entry(config, cover_ver, kind, path, name, page, total, action):
+def _entry(config, cover_ver, kind, path, name, page, total, action, recent=0):
     status, rating = _meta(config, path)
+    try:
+        modified = os.path.getmtime(path)
+    except OSError:
+        modified = 0
     return {
         "kind": kind, "path": path, "name": name, "page": page, "total": total,
         "progress": (min(1.0, (page + 1) / total) if total and page > 0 else 0.0) if kind == "manga"
         else (min(1.0, page / total) if total else 0.0),
         "status": status, "statusLabel": STATUS_LABELS.get(status, ""), "rating": rating or 0,
+        "modified": modified, "recent": recent,
         "cover": cover_url(path, kind == "folder", cover_ver.get(path, 0)),
         "open": action,
     }
@@ -63,12 +84,13 @@ def _manga_entry(config, cover_ver, path, action):
         return None
     prog = config.get("progress", {}).get(path, {})
     page = prog.get("page", 0) if isinstance(prog, dict) else 0
-    return _entry(config, cover_ver, "manga", path, manga.display_name, page, len(manga.pages), action)
+    return _entry(config, cover_ver, "manga", path, manga.display_name, page, len(manga.pages), action,
+                  read_time(prog))
 
 
 def _folder_entry(config, cover_ver, path, action):
-    read, total = folder_progress(config.get("progress", {}), path)
-    return _entry(config, cover_ver, "folder", path, os.path.basename(path), read, total, action)
+    read, total, recent = _folder_stats(config.get("progress", {}), path)
+    return _entry(config, cover_ver, "folder", path, os.path.basename(path), read, total, action, recent)
 
 
 def scan_directory(config, cover_ver, target_dir):
@@ -79,7 +101,7 @@ def scan_directory(config, cover_ver, target_dir):
     except Exception as e:
         logging.error(f"Ошибка чтения папки {target_dir}: {e}")
         return entries
-    for item in natsorted(raw):
+    for item in natsorted(raw, alg=ns.FLOAT | ns.NOEXP):
         path = os.path.join(target_dir, item)
         if os.path.isfile(path) and item.lower().endswith(ARCHIVE_EXTENSIONS):
             e = _manga_entry(config, cover_ver, path, "info")
@@ -132,8 +154,11 @@ def scan_flat(config, cover_ver, mode):
             if not os.path.exists(path) or not isinstance(data, dict):
                 continue
             if 0 < data.get("page", 0) < (data.get("total", 0) - 1):
-                rel = os.path.relpath(path, root)
-                if not rel.startswith(".."):
+                try:
+                    rel = os.path.relpath(path, root)
+                except ValueError:  # Прежняя библиотека на другом диске.
+                    continue
+                if rel != os.pardir and not rel.startswith(os.pardir + os.sep):
                     tops.add(os.path.join(root, rel.split(os.sep)[0]))
         for p in natsorted(tops):
             add_path(p, "continue", "info")
@@ -152,7 +177,7 @@ def scan_flat(config, cover_ver, mode):
                     done.add(p)
             elif os.path.isdir(p):
                 read, total = folder_progress(progress, p)
-                if total > 0 and read >= total - 5:
+                if total > 0 and read >= total:
                     done.add(p)
         for p in natsorted(done):
             add_path(p, "completed", "end")
@@ -165,8 +190,12 @@ class LibraryModel(QAbstractListModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._all = []
+        self._ordered = []
         self._shown = []
         self._filter = ""
+        self.sort_key = "name"
+        self.status_filter = "all"
+        self.rating_filter = -1
         self._role_ids = {Qt.ItemDataRole.UserRole + 1 + i: n for i, n in enumerate(self.ROLES)}
 
     def roleNames(self):
@@ -184,12 +213,38 @@ class LibraryModel(QAbstractListModel):
     def entry(self, row):
         return self._shown[row] if 0 <= row < len(self._shown) else None
 
-    def set_entries(self, entries):
-        self._all = entries
+    def set_entries(self, entries, sort_key=None):
+        # При равных оценках, датах и прогрессе сохраняем естественный порядок названий.
+        self._all = natsorted(entries, key=lambda e: e["name"], alg=ns.FLOAT | ns.NOEXP | ns.IGNORECASE)
+        if sort_key in SORTS:
+            self.sort_key = sort_key
+        self._sort()
+
+    def set_options(self, sort_key, status, rating):
+        if sort_key not in SORTS or (status != "all" and status not in STATUS_LABELS) or not -1 <= rating <= 5:
+            return False
+        if (sort_key, status, rating) == (self.sort_key, self.status_filter, self.rating_filter):
+            return False
+        self.status_filter = status
+        self.rating_filter = rating
+        if sort_key != self.sort_key:
+            self.sort_key = sort_key
+            self._sort()
+        else:
+            self._apply()
+        return True
+
+    def _sort(self):
+        if self.sort_key == "name":
+            self._ordered = self._all
+        elif self.sort_key == "name_desc":
+            self._ordered = self._all[::-1]
+        else:
+            self._ordered = sorted(self._all, key=lambda e: e.get(self.sort_key) or 0, reverse=True)
         self._apply()
 
     def set_filter(self, text):
-        self._filter = (text or "").lower().strip()
+        self._filter = (text or "").casefold().strip().replace("ё", "е")
         self._apply()
 
     def total_count(self):
@@ -199,7 +254,11 @@ class LibraryModel(QAbstractListModel):
         return len(self._shown)
 
     def _apply(self):
-        self.beginResetModel()
         f = self._filter
-        self._shown = [e for e in self._all if not f or f in e["name"].lower()]
+        shown = [e for e in self._ordered
+                 if (self.status_filter == "all" or (e.get("status") or "none") == self.status_filter)
+                 and (self.rating_filter < 0 or (e.get("rating") or 0) == self.rating_filter)
+                 and (not f or f in e["name"].casefold().replace("ё", "е"))]
+        self.beginResetModel()
+        self._shown = shown
         self.endResetModel()

@@ -9,7 +9,8 @@ Modal {
 
     Item {
         width: parent.width
-        height: Math.min(scroll.contentHeight, 560)
+        height: Math.min(scroll.contentHeight, 560,
+                         root.parent ? Math.max(240, root.parent.height - Theme.s6 * 2 - 174) : 560)
         implicitHeight: height
 
         Flickable {
@@ -19,7 +20,7 @@ Modal {
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             C.ScrollBar.vertical: AppScrollBar {}
-            DragScroll {}
+            DragScroll { flick: scroll }
 
             Column {
                 id: col
@@ -185,7 +186,7 @@ Modal {
                     SectionTitle { text: "Прогресс чтения" }
                     Text {
                         width: parent.width
-                        text: "Перенесите прогресс на другое устройство: экспортируйте файл и импортируйте его там. Пути хранятся относительно папки с мангой."
+                        text: "Экспорт сохраняет прогресс, закладки, статусы, оценки и режим чтения. На другом устройстве сохраните структуру папок. При дополнении закладки объединяются, при замене обновляются только записи из файла."
                         wrapMode: Text.WordWrap
                         color: Theme.textDim
                         font.family: Theme.uiFont
@@ -256,8 +257,13 @@ Modal {
                         model: [
                             ["← →, колесо мыши", "Листать страницы"],
                             ["Ctrl + колесо", "Масштаб (и в режиме ленты)"],
-                            ["Двойной щелчок", "Приблизить в точку; ещё раз — вернуть"],
+                            ["Двойной щелчок", "Приблизить или вернуть масштаб"],
                             ["Правая кнопка", "Сбросить масштаб"],
+                            ["B", "Поставить или снять закладку"],
+                            ["Ctrl + B", "Открыть закладки серии"],
+                            ["R", "Изменить направление листания"],
+                            ["C", "Открыть оглавление"],
+                            ["Ctrl + J", "Открыть загрузки"],
                             ["M", "Переключить страницы и ленту"],
                             ["F11", "Полный экран"],
                             ["Esc или боковая кнопка мыши", "Назад"]

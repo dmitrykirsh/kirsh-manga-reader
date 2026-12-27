@@ -11,10 +11,11 @@ Item {
     property bool active: false
     readonly property var rd: backend.reader
     readonly property bool webtoon: rd.webtoon
+    readonly property bool rtl: !webtoon && rd.rtl
 
     property real zoom: 1
     property bool barsVisible: true
-    property bool overlayOpen: chaptersDlg.opened || (hub ? hub.anyOpen : false)
+    property bool overlayOpen: chaptersDlg.visible || bookmarksDlg.visible || (hub ? hub.anyOpen : false)
     property real wheelAccum: 0
 
     // Резерв под верхнюю/нижнюю панель: страница вписывается между ними, а не под них —
@@ -56,8 +57,12 @@ Item {
         v.contentY = Math.max(0, Math.min(v.contentHeight - v.height, v.contentY + dy))
     }
     function flip(d) {
-        if (d > 0 && rd.page >= rd.pageCount - 1) return
+        if ((d > 0 && rd.page >= rd.pageCount - 1) || (d < 0 && rd.page <= 0)) return
         rd.jumpTo(rd.page + d)
+    }
+    function flipHorizontal(side) { flip(rtl ? -side : side) }
+    function readingArea(y) {
+        return !overlayOpen && (!barsVisible || (y >= topBar.height && y < height - bottomBar.height))
     }
 
     Connections {
@@ -71,7 +76,7 @@ Item {
     onActiveChanged: if (active) { zoom = 1; barsVisible = true; idleTimer.restart(); forceActiveFocus() }
     // Клавиши листания живут на page: после закрытия любого попапа/модалки (не только
     // оглавления) возвращаем фокус сюда, иначе ←/→ перестают долистывать до следующего клика.
-    onOverlayOpenChanged: if (!overlayOpen) forceActiveFocus()
+    onOverlayOpenChanged: if (active && !overlayOpen) forceActiveFocus()
 
     // ------------------------------------------------------------ постраничный режим
     Flickable {
@@ -84,7 +89,10 @@ Item {
         boundsBehavior: Flickable.StopAtBounds
         clip: true
 
-        readonly property real fit: cur.implicitWidth > 0 ? Math.min(width / cur.implicitWidth, (height - page.topInset - page.botInset) / cur.implicitHeight) : 1
+        // implicitHeight у PreserveAspectFit зависит от ширины элемента.
+        // Используем размер исходника, чтобы зум не запускал циклический пересчёт.
+        readonly property real fit: cur.imageSize.width > 0 && cur.imageSize.height > 0
+            ? Math.min(width / cur.imageSize.width, Math.max(0, height - page.topInset - page.botInset) / cur.imageSize.height) : 0
 
         // Ctrl+колесо = масштаб. Обработчик — прямой потомок Flickable, а не соседний с ним
         // элемент: иначе Flickable иногда перехватывает wheel-событие себе первым.
@@ -111,11 +119,15 @@ Item {
             smooth: true
             mipmap: true
             fillMode: Image.PreserveAspectFit
-            width: implicitWidth * paged.fit * page.zoom
-            height: implicitHeight * paged.fit * page.zoom
+            property size imageSize: Qt.size(0, 0)
+            width: imageSize.width * paged.fit * page.zoom
+            height: imageSize.height * paged.fit * page.zoom
             x: Math.max(0, (paged.contentWidth - width) / 2)
             y: Math.max(page.topInset, page.topInset + (paged.contentHeight - page.topInset - page.botInset - height) / 2)
-            onStatusChanged: if (status === Image.Ready) ghost.shown = source
+            onStatusChanged: if (status === Image.Ready) {
+                imageSize = sourceSize
+                ghost.shown = source
+            }
         }
         // прогрев соседних страниц (кэш QML): листание без задержки
         Image { source: page.active && !page.webtoon && page.rd.page + 1 < page.rd.pageCount ? "image://page/" + page.rd.gen + "/" + (page.rd.page + 1) : ""; asynchronous: true; cache: true; visible: false }
@@ -144,7 +156,7 @@ Item {
         anchors.bottomMargin: page.botInset
         visible: page.webtoon
         model: page.webtoon ? page.rd.pageCount : 0
-        cacheBuffer: height * 2
+        cacheBuffer: Math.max(0, height * 2)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         // Колонка ≤ 960 px считается внутри delegate (см. imgW); тут только ширина вьюпорта.
@@ -205,38 +217,50 @@ Item {
             }
         }
     }
-    // зоны нажатия: левая треть — назад, правая — вперёд, середина — показать/скрыть панели
+    // Направление меняет только горизонтальные команды. Колесо и лента остаются вертикальными.
     TapHandler {
         acceptedButtons: Qt.LeftButton
         enabled: !page.webtoon
         onSingleTapped: (p) => {
+            if (!page.readingArea(p.position.y)) return
             page.forceActiveFocus()
             if (page.zoom > 1.001) { page.barsVisible = !page.barsVisible; return }
             var x = p.position.x / page.width
-            if (x < 0.3) page.flip(-1)
-            else if (x > 0.7) page.flip(1)
+            if (x < 0.3) page.flipHorizontal(-1)
+            else if (x > 0.7) page.flipHorizontal(1)
             else page.barsVisible = !page.barsVisible
         }
-        onDoubleTapped: (p) => page.zoomAt(p.position.x, p.position.y, page.zoom > 1.001 ? 1 : 2.4)
+        onDoubleTapped: (p) => { if (page.readingArea(p.position.y)) page.zoomAt(p.position.x, p.position.y, page.zoom > 1.001 ? 1 : 2.4) }
     }
     TapHandler {
         acceptedButtons: Qt.LeftButton
         enabled: page.webtoon
-        onSingleTapped: { page.forceActiveFocus(); page.barsVisible = !page.barsVisible }
+        onSingleTapped: (p) => {
+            if (!page.readingArea(p.position.y)) return
+            page.forceActiveFocus()
+            page.barsVisible = !page.barsVisible
+        }
     }
     TapHandler { acceptedButtons: Qt.RightButton; onTapped: page.resetZoom() }
     TapHandler { acceptedButtons: Qt.BackButton; onTapped: backend.closeReader() }
 
     Keys.onPressed: (e) => {
+        if (page.overlayOpen) return
         var step = Math.round(page.height * 0.8)
         switch (e.key) {
         case Qt.Key_Escape:
             if (!page.overlayOpen) backend.closeReader()
             break
-        case Qt.Key_Left: case Qt.Key_A: case Qt.Key_PageUp:
+        case Qt.Key_Left: case Qt.Key_A:
+            if (page.webtoon) page.scrollBy(-step); else page.flipHorizontal(-1)
+            break
+        case Qt.Key_Right: case Qt.Key_D:
+            if (page.webtoon) page.scrollBy(step); else page.flipHorizontal(1)
+            break
+        case Qt.Key_PageUp:
             if (page.webtoon) page.scrollBy(-step); else page.flip(-1)
             break
-        case Qt.Key_Right: case Qt.Key_D: case Qt.Key_PageDown: case Qt.Key_Space:
+        case Qt.Key_PageDown: case Qt.Key_Space:
             if (page.webtoon) page.scrollBy(step); else page.flip(1)
             break
         case Qt.Key_Up: page.scrollBy(-Math.round(step / 3)); break
@@ -244,6 +268,16 @@ Item {
         case Qt.Key_Home: page.rd.jumpTo(0); break
         case Qt.Key_End: page.rd.jumpTo(page.rd.pageCount - 1); break
         case Qt.Key_M: page.rd.toggleWebtoon(); break
+        case Qt.Key_B:
+            if (e.isAutoRepeat) break
+            if (e.modifiers === Qt.ControlModifier) bookmarksDlg.open()
+            else if (e.modifiers === Qt.NoModifier) { page.rd.toggleBookmark(); page.pokeBars() }
+            else return
+            break
+        case Qt.Key_R:
+            if (page.webtoon || e.modifiers !== Qt.NoModifier) return
+            if (!e.isAutoRepeat) { page.rd.toggleRtl(); page.pokeBars() }
+            break
         case Qt.Key_C: if (page.rd.chapters.length > 0) chaptersDlg.open(); break
         case Qt.Key_Plus: case Qt.Key_Equal: page.zoomAt(page.width / 2, page.height / 2, page.zoom * 1.2); break
         case Qt.Key_Minus: page.zoomAt(page.width / 2, page.height / 2, page.zoom / 1.2); break
@@ -316,6 +350,14 @@ Item {
                 onClicked: page.resetZoom()
             }
             IconButton { icon: "list"; tip: "Оглавление (C)"; visible: page.rd.chapters.length > 0; onClicked: chaptersDlg.open() }
+            AppButton {
+                objectName: "showBookmarks"
+                anchors.verticalCenter: parent.verticalCenter
+                compact: true
+                icon: "bookmark"
+                text: "Закладки" + (page.rd.bookmarks.length ? " · " + page.rd.bookmarks.length : "")
+                onClicked: bookmarksDlg.open()
+            }
             Segmented {
                 anchors.verticalCenter: parent.verticalCenter
                 // Не встаёт в фокус по табу/клику — иначе перехватывает ←/→ у читалки (см. AppSlider выше).
@@ -350,16 +392,19 @@ Item {
 
         IconButton {
             id: prevBtn
+            objectName: "readerLeft"
             x: Theme.s4
             anchors.verticalCenter: parent.verticalCenter
-            icon: "chevron-left"; tip: "Предыдущая страница"
-            enabled: page.rd.page > 0
-            onClicked: page.flip(-1)
+            icon: "chevron-left"; tip: page.rtl ? "Следующая страница" : "Предыдущая страница"
+            enabled: page.rtl ? page.rd.page < page.rd.pageCount - 1 : page.rd.page > 0
+            onClicked: page.flipHorizontal(-1)
         }
         AppSlider {
+            id: pageSlider
             x: prevBtn.x + prevBtn.width + Theme.s3
-            width: parent.width - x - nextBtn.width - pageChip.width - Theme.s3 * 2 - Theme.s4 * 2
+            width: nextBtn.x - x - Theme.s3
             anchors.verticalCenter: parent.verticalCenter
+            transform: Scale { origin.x: pageSlider.width / 2; xScale: page.rtl ? -1 : 1 }
             // Не встаёт в фокус по табу/клику: иначе она перехватывает ←/→/↑/↓ и листание
             // страниц клавиатурой перестаёт работать, пока фокус не вернётся на читалку.
             activeFocusOnTab: false
@@ -371,22 +416,45 @@ Item {
         }
         IconButton {
             id: nextBtn
-            anchors.right: pageChip.left
+            objectName: "readerRight"
+            anchors.right: pageActions.left
             anchors.rightMargin: Theme.s3
             anchors.verticalCenter: parent.verticalCenter
-            icon: "chevron-right"; tip: "Следующая страница"
-            enabled: page.rd.page < page.rd.pageCount - 1
-            onClicked: page.flip(1)
+            icon: "chevron-right"; tip: page.rtl ? "Предыдущая страница" : "Следующая страница"
+            enabled: page.rtl ? page.rd.page > 0 : page.rd.page < page.rd.pageCount - 1
+            onClicked: page.flipHorizontal(1)
         }
-        AppButton {
-            id: pageChip
+        Row {
+            id: pageActions
             anchors.right: parent.right
             anchors.rightMargin: Theme.s4
             anchors.verticalCenter: parent.verticalCenter
-            compact: true
-            text: (page.rd.page + 1) + " / " + page.rd.pageCount
-            onClicked: page.hub.prompt("Перейти к странице", "Введите номер от 1 до " + page.rd.pageCount + ".", "Номер страницы", "", String(page.rd.page + 1), "Перейти",
-                                       function (v) { var n = parseInt(v); if (!isNaN(n)) page.rd.jumpTo(Math.max(1, Math.min(page.rd.pageCount, n)) - 1) })
+            spacing: Theme.s2
+            AppButton {
+                anchors.verticalCenter: parent.verticalCenter
+                compact: true
+                text: (page.rd.page + 1) + " / " + page.rd.pageCount
+                onClicked: page.hub.prompt("Перейти к странице", "Введите номер от 1 до " + page.rd.pageCount + ".", "Номер страницы", "", String(page.rd.page + 1), "Перейти",
+                                           function (v) { var n = parseInt(v); if (!isNaN(n)) page.rd.jumpTo(Math.max(1, Math.min(page.rd.pageCount, n)) - 1) })
+            }
+            IconButton {
+                objectName: "toggleBookmark"
+                icon: "bookmark"
+                tip: page.rd.bookmarked ? "Снять закладку (B)" : "Добавить закладку (B)"
+                checked: page.rd.bookmarked
+                enabled: page.rd.pageCount > 0
+                onClicked: page.rd.toggleBookmark()
+            }
+            AppButton {
+                objectName: "toggleDirection"
+                anchors.verticalCenter: parent.verticalCenter
+                visible: !page.webtoon
+                compact: true
+                checked: page.rtl
+                icon: page.rtl ? "chevron-left" : "chevron-right"
+                text: page.rtl ? "Справа налево" : "Слева направо"
+                onClicked: page.rd.toggleRtl()
+            }
         }
     }
 
@@ -428,6 +496,9 @@ Item {
                     ["← →, колесо", "листать"],
                     ["Ctrl + колесо", "масштаб"],
                     ["Двойной щелчок", "приблизить"],
+                    ["B", "поставить закладку"],
+                    ["Ctrl + B", "все закладки"],
+                    ["R", "направление чтения"],
                     ["M", "страницы / лента"],
                     ["Esc", "назад"]
                 ]
@@ -442,6 +513,70 @@ Item {
                 spacing: Theme.s2
                 AppButton { compact: true; text: "Понятно"; variant: "primary"; onClicked: page.rd.dismissHint() }
                 AppButton { compact: true; text: "Скрыть"; variant: "ghost"; onClicked: page.rd.hideHintOnce() }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ закладки
+    Modal {
+        id: bookmarksDlg
+        objectName: "bookmarksDialog"
+        title: "Закладки"
+        subtitle: "B — поставить или снять закладку. Ctrl + B — открыть список."
+        panelWidth: 520
+        onClosed: page.forceActiveFocus()
+        Column {
+            width: parent.width
+            spacing: Theme.s3
+            AppButton {
+                objectName: "bookmarkCurrentPage"
+                icon: "bookmark"
+                enabled: page.rd.pageCount > 0
+                checked: page.rd.bookmarked
+                text: (page.rd.bookmarked ? "Снять закладку · " : "Добавить закладку · ") + "стр. " + (page.rd.page + 1)
+                onClicked: page.rd.toggleBookmark()
+            }
+            Text {
+                visible: !page.rd.bookmarks.length
+                text: "Здесь появятся отмеченные страницы."
+                color: Theme.textDim
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fsBody
+            }
+            ListView {
+                id: bookmarkList
+                width: parent.width
+                height: Math.min(count * 48, 336)
+                clip: true
+                model: page.rd.bookmarks
+                boundsBehavior: Flickable.StopAtBounds
+                C.ScrollBar.vertical: AppScrollBar {}
+                delegate: Row {
+                    required property var modelData
+                    required property int index
+                    width: bookmarkList.width - Theme.s2
+                    height: 48
+                    ChapterRow {
+                        objectName: "openBookmark" + index
+                        width: parent.width - removeMark.width
+                        name: modelData.name
+                        detail: "Страница " + (modelData.page + 1)
+                        current: modelData.current && modelData.page === page.rd.page
+                        Accessible.name: name + ", " + detail
+                        onClicked: {
+                            bookmarksDlg.close()
+                            page.rd.openBookmark(modelData.path, modelData.page)
+                        }
+                    }
+                    IconButton {
+                        id: removeMark
+                        objectName: "removeBookmark" + index
+                        anchors.verticalCenter: parent.verticalCenter
+                        icon: "trash"
+                        tip: "Удалить закладку · стр. " + (modelData.page + 1)
+                        onClicked: page.rd.removeBookmark(modelData.path, modelData.page)
+                    }
+                }
             }
         }
     }
